@@ -2,15 +2,19 @@
 """Generate the core-v2 migration tracker page.
 
 Everything on the page is computed from guard-enforced repo state (never hand-typed):
-  scripts/c_subsystem_baseline.json            the C/C++ line budget, ceiling exceptions, and platform guards
-  scripts/check_crate_layers.py                LAYERS: the named crate plan (the coverage denominator)
+  scripts/c_subsystem_baseline.json            the C/C++ line budget, runtime breakdown, hotspots, exceptions, platform guards
+  scripts/check_crate_layers.py                LAYERS: the named crate plan (scaffolding coverage)
   crates/**/*.rs                               the Rust lines actually ported
   peanuts-docs/development/core/functions/     the function ledger: moved / gone / open rows (recursive)
   peanuts-docs/development/core/ledger/        the knowledge ledger: driver fixes & notes triaged vs open
+  scripts/driver_branch_baseline.json          driver branches outside HAL
+  scripts/hotpath_env_allowlist.tsv            hot-path env allowlist
+  tests/known_failures.tsv                     known failing tool tests
+  scripts/rust_core_gate.py                    FMT_PENDING crates
   git log                                      recent commits on the checked-out rev
   --prs <json>                                 optional open PRs JSON from GitHub's pulls API
 
-The only manual content is tracks.toml next to this script (done definition, track A-F lines,
+The only manual content is tracks.toml next to this script (done definition, track A-F checklists,
 open work, highlights). The page stamps the rev and time it was generated at, emits meta.json
 beside --out for live browser auto-refresh, and reads the checkout only.
 
@@ -62,6 +66,25 @@ def to_utc_iso(ts: str) -> tuple[str, str, str]:
     )
 
 
+def classify_c_path(path: str) -> str:
+    if "/tests/" in path or "/test/" in path or path.endswith(("_test.c", "_test.cpp")):
+        return "tests"
+    if (
+        "fsr3/" in path
+        or "gsr2/" in path
+        or path.endswith("_spv.h")
+        or "ndsr_" in path
+        or "present_fsr" in path
+        or "present_sgsr" in path
+    ):
+        return "spv"
+    if path.startswith("engine/gfx/"):
+        return "gfx"
+    if path.startswith("engine/host/"):
+        return "host"
+    return "other"
+
+
 def c_budget(
     repo: Path,
 ) -> tuple[
@@ -70,17 +93,19 @@ def c_budget(
     int,
     list[tuple[str, int, str, int, str]],
     list[tuple[str, int, int, str]],
+    dict[str, int],
+    dict[str, int],
 ]:
-    """Return (total_ceiling, file_count, platform_total, ceiling_exceptions, platform_only)."""
+    """Return (total_ceiling, file_count, platform_total, ceiling_exceptions, platform_only, breakdown, files_map)."""
     data = json.loads((repo / "scripts" / "c_subsystem_baseline.json").read_text(encoding="utf-8"))
     total = count = platform_total = 0
     ceiling_exceptions: list[tuple[str, int, str, int, str]] = []
     platform_only: list[tuple[str, int, int, str]] = []
+    breakdown = {"gfx": 0, "host": 0, "other": 0, "tests": 0, "spv": 0}
+    files_map: dict[str, int] = {}
     for path, value in data["files"].items():
         if isinstance(value, dict):
             ceiling = int(value["ceiling"])
-            total += ceiling
-            count += 1
             exc = str(value.get("exception", "")).strip()
             plat_lines = int(value.get("platform_lines", 0) or 0)
             plat_exc = str(value.get("platform_exception", "")).strip()
@@ -90,13 +115,16 @@ def c_budget(
             elif plat_lines > 0 or plat_exc:
                 platform_only.append((path, ceiling, plat_lines, plat_exc))
         else:
-            total += int(value)
-            count += 1
-    return total, count, platform_total, ceiling_exceptions, platform_only
+            ceiling = int(value)
+        total += ceiling
+        count += 1
+        breakdown[classify_c_path(path)] += ceiling
+        files_map[path] = ceiling
+    return total, count, platform_total, ceiling_exceptions, platform_only, breakdown, files_map
 
 
-def zero_point_budget(repo: Path, ref: str = ZERO_POINT) -> tuple[int, int] | None:
-    """Return (total_ceiling, file_count) at the zero-point tag, or None if unavailable."""
+def zero_point_budget(repo: Path, ref: str = ZERO_POINT) -> tuple[int, int, int] | None:
+    """Return (total_ceiling, file_count, core_runtime_ceiling) at the zero-point tag, or None if unavailable."""
     r = subprocess.run(
         ["git", "-C", str(repo), "show", f"{ref}:scripts/c_subsystem_baseline.json"],
         capture_output=True,
@@ -111,8 +139,13 @@ def zero_point_budget(repo: Path, ref: str = ZERO_POINT) -> tuple[int, int] | No
     except json.JSONDecodeError:
         return None
     files = data.get("files", {})
-    total = sum(int(v["ceiling"]) if isinstance(v, dict) else int(v) for v in files.values())
-    return total, len(files)
+    total = core_rt = 0
+    for path, v in files.items():
+        n = int(v["ceiling"]) if isinstance(v, dict) else int(v)
+        total += n
+        if classify_c_path(path) in ("gfx", "host"):
+            core_rt += n
+    return total, len(files), core_rt
 
 
 def crate_coverage(repo: Path) -> tuple[dict[str, str], set[str], list[str], list[str]]:
@@ -183,15 +216,17 @@ def function_ledger(repo: Path) -> tuple[int, int, int, int]:
     return moved, gone, open_, tsv_count
 
 
-def knowledge_ledger(repo: Path) -> tuple[dict[str, int], int]:
-    """Return (counts_by_disposition, tsv_count) across peanuts-docs/development/core/ledger/**/*.tsv."""
+def knowledge_ledger(repo: Path) -> tuple[dict[str, int], int, dict[str, tuple[int, int]]]:
+    """Return (counts_by_disposition, tsv_count, per_file_open_total) across ledger/**/*.tsv."""
     counts = {"test": 0, "corpus": 0, "quirk": 0, "obsolete": 0, "open": 0}
+    per_file: dict[str, tuple[int, int]] = {}
     tsv_count = 0
     ld_dir = repo / "peanuts-docs" / "development" / "core" / "ledger"
     if not ld_dir.is_dir():
-        return counts, 0
+        return counts, 0, per_file
     for tsv in sorted(ld_dir.rglob("*.tsv")):
         tsv_count += 1
+        f_open = f_total = 0
         for line in tsv.read_text(encoding="utf-8", errors="replace").splitlines()[1:]:
             if not line.strip():
                 continue
@@ -199,7 +234,76 @@ def knowledge_ledger(repo: Path) -> tuple[dict[str, int], int]:
             disp = fields[3].strip() if len(fields) > 3 else ""
             if disp in counts:
                 counts[disp] += 1
-    return counts, tsv_count
+                f_total += 1
+                if disp == "open":
+                    f_open += 1
+        src_name = tsv.name[:-4] if tsv.name.endswith(".tsv") else tsv.name
+        per_file[src_name] = (f_open, f_total)
+    return counts, tsv_count, per_file
+
+
+def c_hotspots(
+    files_map: dict[str, int], per_file_kl: dict[str, tuple[int, int]], limit: int = 10
+) -> list[tuple[str, int, int, int]]:
+    """Return top `limit` largest core C runtime files (gfx/host) with (path, ceiling, kl_open, kl_total)."""
+    rows: list[tuple[int, str, int, int]] = []
+    for path, ceiling in files_map.items():
+        if classify_c_path(path) not in ("gfx", "host"):
+            continue
+        kl_open, kl_total = per_file_kl.get(Path(path).name, (0, 0))
+        rows.append((ceiling, path, kl_open, kl_total))
+    rows.sort(reverse=True)
+    return [(path, ceiling, kl_open, kl_total) for ceiling, path, kl_open, kl_total in rows[:limit]]
+
+
+def guard_debt(repo: Path) -> dict:
+    """Read guard-enforced allowlists and pending debt lists."""
+    driver_branches = 0
+    db_path = repo / "scripts" / "driver_branch_baseline.json"
+    if db_path.is_file():
+        db = json.loads(db_path.read_text(encoding="utf-8"))
+        driver_branches = len(db.get("ceilings", {}))
+
+    hotpath_env: list[tuple[str, str]] = []
+    hp_path = repo / "scripts" / "hotpath_env_allowlist.tsv"
+    if hp_path.is_file():
+        for line in hp_path.read_text(encoding="utf-8", errors="replace").splitlines()[1:]:
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            parts = line.split("\t", 1)
+            hotpath_env.append((parts[0].strip(), parts[1].strip() if len(parts) > 1 else ""))
+
+    known_failures: list[tuple[str, str, str, str]] = []
+    kf_path = repo / "tests" / "known_failures.tsv"
+    if kf_path.is_file():
+        for line in kf_path.read_text(encoding="utf-8", errors="replace").splitlines()[1:]:
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            parts = (line.split("\t") + ["", "", "", ""])[:4]
+            known_failures.append((parts[0].strip(), parts[1].strip(), parts[2].strip(), parts[3].strip()))
+
+    fmt_pending: list[str] = []
+    gate_path = repo / "scripts" / "rust_core_gate.py"
+    if gate_path.is_file():
+        tree = ast.parse(gate_path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and any(getattr(t, "id", None) == "FMT_PENDING" for t in node.targets):
+                fmt_pending = list(ast.literal_eval(node.value))
+                break
+            if (
+                isinstance(node, ast.AnnAssign)
+                and getattr(node.target, "id", None) == "FMT_PENDING"
+                and node.value is not None
+            ):
+                fmt_pending = list(ast.literal_eval(node.value))
+                break
+
+    return {
+        "driver_branches": driver_branches,
+        "hotpath_env": hotpath_env,
+        "known_failures": known_failures,
+        "fmt_pending": fmt_pending,
+    }
 
 
 def commits(repo: Path, n: int = 12) -> list[tuple[str, str, str, str]]:
@@ -259,12 +363,14 @@ def bar(pct: int) -> str:
 
 def render(repo: Path, tracks: dict, out: Path, prs_path: Path | None = None) -> None:
     e = html.escape
-    c_total, c_files, plat_total, ceiling_exceptions, platform_only = c_budget(repo)
+    c_total, c_files, plat_total, ceiling_exceptions, platform_only, c_cats, c_files_map = c_budget(repo)
     zp = zero_point_budget(repo)
     layers, present, missing, extra = crate_coverage(repo)
     r_loc, r_crates, r_groups = rust_lines(repo, layers)
     moved, gone, open_, fn_files = function_ledger(repo)
-    kl_counts, kl_files = knowledge_ledger(repo)
+    kl_counts, kl_files, kl_per_file = knowledge_ledger(repo)
+    hotspots = c_hotspots(c_files_map, kl_per_file, limit=10)
+    debt = guard_debt(repo)
     feed = commits(repo)
     prs, prs_hash = load_prs(prs_path)
 
@@ -275,57 +381,105 @@ def render(repo: Path, tracks: dict, out: Path, prs_path: Path | None = None) ->
     generated_iso = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
     generated_short = now_utc.strftime("%Y-%m-%d %H:%M UTC")
 
+    core_rt = c_cats["gfx"] + c_cats["host"]
     named = len(layers)
     present_named = len(set(layers) & present)
     covered = round(100 * present_named / named) if named else 0
-    share = round(100 * r_loc / (r_loc + c_total)) if (r_loc + c_total) else 0
 
     fn_accounted = moved + gone
-    fn_total = fn_accounted + open_
-    fn_pct = round(100 * fn_accounted / fn_total) if fn_total else 0
 
     kl_resolved = kl_counts["test"] + kl_counts["corpus"] + kl_counts["quirk"] + kl_counts["obsolete"]
     kl_total = kl_resolved + kl_counts["open"]
     kl_pct = round(100 * kl_resolved / kl_total) if kl_total else 0
 
     track_list = tracks.get("track", [])
-    done_tracks = sum(1 for t in track_list if str(t.get("status", "")).strip().lower() in ("landed", "done"))
+    done_tracks = 0
+    track_rows_html = []
+    for t in track_list:
+        done_items = [str(x) for x in t.get("done", [])]
+        gap_items = [str(x) for x in t.get("gaps", [])]
+        def_items = [str(x) for x in t.get("deferred", [])]
+        if done_items or gap_items:
+            total_req = len(done_items) + len(gap_items)
+            width = round(100 * len(done_items) / total_req) if total_req else 0
+            if len(gap_items) == 0 and len(done_items) > 0:
+                status = "landed"
+            elif len(done_items) == 0:
+                status = "not started"
+            else:
+                status = "in progress"
+            pct_label = f'<span class="muted">{len(done_items)}/{total_req} · {width}%</span>'
+            gaps_html = ""
+            if gap_items:
+                gaps_lis = "".join(f"<li>{e(g)}</li>" for g in gap_items)
+                gaps_html = f'<ul class="gap-list">{gaps_lis}</ul>'
+            details_parts = []
+            if done_items:
+                done_lis = "".join(f"<li>{e(d)}</li>" for d in done_items)
+                details_parts.append(f"<p class=\"muted\"><strong>Done:</strong></p><ul>{done_lis}</ul>")
+            if def_items:
+                def_lis = "".join(f"<li>{e(d)}</li>" for d in def_items)
+                details_parts.append(
+                    f'<p class="muted"><strong>Deferred (excluded from 100%):</strong></p><ul>{def_lis}</ul>'
+                )
+            summary_txt = f"{len(done_items)} done" + (
+                f" · {len(def_items)} deferred (excluded from 100%)" if def_items else ""
+            )
+            details_html = f"<details><summary>{e(summary_txt)}</summary>{''.join(details_parts)}</details>"
+            track_rows_html.append(
+                f'<div class="track"><div class="trackhead"><strong>{e(str(t.get("id", "?")))} · '
+                f'{e(str(t.get("title", "")))}</strong><span class="chip">{e(status)}</span>'
+                f'{pct_label}<span class="muted">updated {e(str(t.get("updated", "?")))}</span></div>'
+                f'{bar(width)}{gaps_html}{details_html}</div>'
+            )
+        else:
+            status = str(t.get("status", "in progress")).strip().lower()
+            width = STATUS_WIDTH.get(status, 50)
+            track_rows_html.append(
+                f'<div class="track"><div class="trackhead"><strong>{e(str(t.get("id", "?")))} · '
+                f'{e(str(t.get("title", "")))}</strong><span class="chip">{e(status)}</span>'
+                f'<span class="muted">updated {e(str(t.get("updated", "?")))}</span></div>'
+                f'{bar(width)}<p class="muted">{e(str(t.get("note", "")))}</p></div>'
+            )
+        if status in ("landed", "done"):
+            done_tracks += 1
+
     done_cfg = tracks.get("done", {})
     done_text = str(done_cfg.get("text", "")).strip()
     done_note = str(done_cfg.get("note", "")).strip()
     placeholder = done_text.upper().startswith("PLACEHOLDER")
 
     if zp is not None:
-        zp_lines, zp_files = zp
+        zp_lines, zp_files, zp_core_rt = zp
         d_lines = c_total - zp_lines
         d_files = c_files - zp_files
+        d_rt = core_rt - zp_core_rt
+        rt_delta_note = f" ({d_rt:+,} vs zero point)"
         c_delta_note = f" · {d_lines:+,} lines, {d_files:+,} files vs zero point"
     else:
+        rt_delta_note = ""
         c_delta_note = ""
 
-    exc_sub = f"C baseline exceptions · {len(platform_only)} platform-guard only" if platform_only else "C baseline exceptions"
+    exc_sub = "C baseline exceptions" + (f" · {len(platform_only)} plat-only" if platform_only else "")
     tiles = [
-        (f"{c_total:,}", f"C/C++ line budget · {c_files} files"),
-        (f"{r_loc:,}", f"Rust lines · {r_crates} crates"),
-        (f"{share}%", "Rust share (workspace vs C/C++)"),
+        (f"{core_rt:,}", "Core C runtime · engine/gfx + host"),
+        (f"{kl_resolved:,} / {kl_total:,}", f"knowledge ledger resolved ({kl_pct}%)"),
+        (f"{fn_accounted}", f"removed C accounted · {open_} open"),
+        (f"{len(debt['known_failures'])}", "known failing tool tests"),
         (f"{len(ceiling_exceptions)}", exc_sub),
-        (f"{fn_accounted}", f"function ledger · {moved} moved, {gone} gone, {open_} open"),
-        (f"{done_tracks} / {len(track_list)}", "tracks landed (declared)"),
+        (f"{done_tracks} / {len(track_list)}", "tracks landed (checklist)"),
     ]
     tile_html = "\n".join(
         f'<div class="tile"><div class="big">{e(v)}</div><div class="muted">{e(l)}</div></div>'
         for v, l in tiles
     )
 
-    def track_row(t: dict) -> str:
-        status = str(t.get("status", "in progress")).strip().lower()
-        width = STATUS_WIDTH.get(status, 50)
-        return (
-            f'<div class="track"><div class="trackhead"><strong>{e(str(t.get("id", "?")))} · '
-            f'{e(str(t.get("title", "")))}</strong><span class="chip">{e(status)}</span>'
-            f'<span class="muted">updated {e(str(t.get("updated", "?")))}</span></div>'
-            f'{bar(width)}<p class="muted">{e(str(t.get("note", "")))}</p></div>'
-        )
+    hotspot_html = "\n".join(
+        f"<li><code>{e(p)}</code> — {c:,} lines"
+        + (f" · {ko} open / {kt} ledger notes" if kt else "")
+        + "</li>"
+        for p, c, ko, kt in hotspots
+    ) or "<li>none</li>"
 
     exc_items = []
     for p, c, x, pl, px in ceiling_exceptions:
@@ -335,6 +489,16 @@ def render(repo: Path, tracks: dict, out: Path, prs_path: Path | None = None) ->
         reason = px or f"{pl} platform lines"
         exc_items.append(f"<li><code>{e(p)}</code> — {c:,} lines (+{pl} platform lines). {e(reason)}</li>")
     exc_html = "\n".join(exc_items) or "<li>none recorded</li>"
+
+    debt_items = []
+    for hp, hr in debt["hotpath_env"]:
+        debt_items.append(f"<li><code>hotpath_env</code> <code>{e(hp)}</code> — {e(hr)}</li>")
+    if debt["fmt_pending"]:
+        crates_str = ", ".join(e(c) for c in debt["fmt_pending"])
+        debt_items.append(f"<li><code>rustfmt pending ({len(debt['fmt_pending'])})</code> — {crates_str}</li>")
+    for mod, area, kind, why in debt["known_failures"]:
+        debt_items.append(f"<li><code>known_failure</code> <code>{e(mod)}</code> ({e(area)}, {e(kind)}) — {e(why)}</li>")
+    debt_html = "\n".join(debt_items) or "<li>none recorded</li>"
 
     pr_section_html = ""
     if prs is not None:
@@ -361,10 +525,7 @@ def render(repo: Path, tracks: dict, out: Path, prs_path: Path | None = None) ->
             pr_body = f'<ul class="feed">{chr(10).join(pr_items)}</ul>'
         else:
             pr_body = f'<p class="muted">No open PRs on {e(REPO_SLUG)}.</p>'
-        pr_section_html = (
-            f'<section><h2>Open PRs <span class="chip">machine</span></h2>'
-            f'{pr_body}</section>'
-        )
+        pr_section_html = f'<section><h2>Open PRs <span class="chip">machine</span></h2>{pr_body}</section>'
 
     commit_items = []
     for fh, sh, c_iso_raw, subj in feed:
@@ -397,6 +558,7 @@ def render(repo: Path, tracks: dict, out: Path, prs_path: Path | None = None) ->
 
     missing_txt = ", ".join(e(m) for m in missing) or "none"
     extra_txt = f" Unlisted in LAYERS: {', '.join(e(x) for x in extra)}." if extra else ""
+    fn_chip = '<span class="chip warn-chip">action needed</span>' if open_ > 0 else '<span class="chip">0 open</span>'
 
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(
@@ -437,9 +599,12 @@ section {{ margin: 14px 0; }}
 .track {{ margin: 12px 0; }}
 .trackhead {{ display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 4px; }}
 .chip {{ border: 1px solid var(--border); border-radius: 999px; padding: 1px 9px; font-size: 12px; white-space: nowrap; }}
+.warn-chip {{ border-color: var(--warn); color: var(--warn); }}
 .bar {{ height: 10px; background: var(--border); border-radius: 6px; overflow: hidden; }}
 .bar > span {{ display: block; height: 100%; background: var(--accent); }}
-.track p, .trackhead .muted {{ font-size: 13px; }}
+.track p, .trackhead .muted, .track details {{ font-size: 13px; }}
+.gap-list {{ margin: 6px 0 4px; padding-left: 18px; font-size: 13px; }}
+.gap-list li {{ margin: 2px 0; }}
 ul {{ margin: 6px 0; padding-left: 20px; }}
 li {{ margin: 4px 0; }}
 ul.feed {{ list-style: none; padding: 0; margin: 6px 0; }}
@@ -475,19 +640,22 @@ generated {e(generated_short)} · checks every 15 min · zero point:
 </section>
 <section>
 <h2>Computed from repo guards <span class="chip">machine</span></h2>
-<div class="track"><div class="trackhead"><strong>Crate coverage</strong><span class="muted">{present_named} / {named} · {covered}%</span></div>
-{bar(covered)}<p class="muted">Layers from <code>scripts/check_crate_layers.py</code>. Missing: {missing_txt}.{extra_txt}</p></div>
-<div class="track"><div class="trackhead"><strong>Rust share (workspace vs C/C++)</strong><span class="muted">{share}%</span></div>
-{bar(share)}<p class="muted">{r_loc:,} Rust ({r_groups['runtime']:,} runtime/base · {r_groups['build']:,} build · {r_groups['tool']:,} tool/test) vs {c_total:,}-line C/C++ budget (+{plat_total} platform lines, includes tests + headers{e(c_delta_note)}). The ratchet keeps C/C++ from growing.</p></div>
+<div class="track"><div class="trackhead"><strong>Core C runtime burn-down</strong><span class="muted">{core_rt:,} lines{e(rt_delta_note)}</span></div>
+<p class="muted"><code>engine/gfx</code> ({c_cats['gfx']:,}) + <code>engine/host</code> ({c_cats['host']:,}). Other C/C++: {c_cats['other']:,} companion/import/mods · {c_cats['tests']:,} tests · {c_cats['spv']:,} embedded SPV = {c_total:,} total (+{plat_total} platform lines{e(c_delta_note)}). Rust: {r_loc:,} lines across {r_crates} crates ({r_groups['runtime']:,} runtime/base · {r_groups['build']:,} build · {r_groups['tool']:,} tool/test).</p>
+<details><summary>Top {len(hotspots)} remaining C runtime hotspots</summary><ul>{hotspot_html}</ul></details></div>
 <div class="track"><div class="trackhead"><strong>Knowledge ledger (C driver fixes &amp; notes)</strong><span class="muted">{kl_resolved:,} / {kl_total:,} · {kl_pct}%</span></div>
 {bar(kl_pct)}<p class="muted">{kl_counts['test']} test · {kl_counts['corpus']} corpus · {kl_counts['quirk']} quirk · {kl_counts['obsolete']} obsolete · {kl_counts['open']:,} open across {kl_files} files in <code>peanuts-docs/development/core/ledger/</code>.</p></div>
-<div class="track"><div class="trackhead"><strong>Function ledger (removed C)</strong><span class="muted">{fn_accounted} accounted ({moved} moved · {gone} gone) · {open_} open · {fn_files} files</span></div>
-{bar(fn_pct)}<p class="muted">Rows in <code>peanuts-docs/development/core/functions/</code> record where removed C functions and driver/switch branches went; CI requires 0 open.</p>
+<div class="track"><div class="trackhead"><strong>Crate scaffolding (<code>LAYERS</code>)</strong><span class="muted">{present_named} / {named} · {covered}%</span></div>
+{bar(covered)}<p class="muted">Workspace crate presence in <code>scripts/check_crate_layers.py</code> (not C retirement). Missing: {missing_txt}.{extra_txt}</p></div>
+<div class="track"><div class="trackhead"><strong>Function ledger (removed C)</strong>{fn_chip}<span class="muted">{fn_accounted} accounted ({moved} moved · {gone} gone) · {open_} open · {fn_files} files</span></div>
+<p class="muted">Every removed C function or driver/switch branch must be recorded in <code>peanuts-docs/development/core/functions/</code>; CI requires 0 open.</p>
 <details><summary>{len(ceiling_exceptions)} baseline ceiling exceptions + {len(platform_only)} platform-guard-only entries</summary><ul>{exc_html}</ul></details></div>
+<div class="track"><div class="trackhead"><strong>Guard debt &amp; allowlists</strong><span class="muted">driver branches outside HAL: {debt['driver_branches']} · hotpath env: {len(debt['hotpath_env'])} · rustfmt pending: {len(debt['fmt_pending'])} · known failing tests: {len(debt['known_failures'])}</span></div>
+<details><summary>View allowlists &amp; known failing tool tests</summary><ul>{debt_html}</ul></details></div>
 </section>
 <section>
 <h2>Tracks <span class="chip">manual</span></h2>
-{chr(10).join(track_row(t) for t in track_list) or "<p class='muted'>No tracks in tracks.toml.</p>"}
+{chr(10).join(track_rows_html) or "<p class='muted'>No tracks in tracks.toml.</p>"}
 </section>
 {f'<section><h2>Highlights <span class="chip">manual</span></h2><ul>{highlight_html}</ul></section>' if highlight_html else ""}
 {f'<section><h2>Open work <span class="chip">manual</span></h2><ul>{open_html}</ul></section>' if open_html else ""}
@@ -498,10 +666,11 @@ generated {e(generated_short)} · checks every 15 min · zero point:
 <ul class="feed">{commit_html}</ul>
 </section>
 <footer>Every computed number comes from guard-enforced repo files in <a href="https://github.com/{REPO_SLUG}/tree/{BRANCH_NAME}">{e(REPO_SLUG)}</a>:
-<code>scripts/c_subsystem_baseline.json</code> (C/C++ budget), <code>scripts/check_crate_layers.py</code> (crate plan),
+<code>scripts/c_subsystem_baseline.json</code> (C/C++ budget &amp; hotspots), <code>scripts/check_crate_layers.py</code> (crate plan),
 <code>crates/</code> (Rust lines), <code>peanuts-docs/development/core/ledger/</code> (knowledge ledger),
-<code>peanuts-docs/development/core/functions/</code> (function ledger), and <code>git log</code> (feed).
-Track lines, highlights, open work, and the done definition are manual in
+<code>peanuts-docs/development/core/functions/</code> (function ledger), <code>scripts/hotpath_env_allowlist.tsv</code>,
+<code>tests/known_failures.tsv</code>, and <code>git log</code> (feed).
+Track checklists, highlights, open work, and the done definition are manual in
 <a href="{TRACKER_URL}/blob/main/tracks.toml"><code>tracks.toml</code></a> and carry their own update dates.
 Regenerate: <code>python3 generate_tracker.py --repo &lt;core-v2 checkout&gt; --out site/index.html</code></footer>
 <script>
@@ -597,9 +766,10 @@ Regenerate: <code>python3 generate_tracker.py --repo &lt;core-v2 checkout&gt; --
     )
 
     print(
-        f"wrote {out} ({rev} @ {rev_short}): C {c_total:,}/{c_files}, Rust {r_loc:,}, "
+        f"wrote {out} ({rev} @ {rev_short}): C {c_total:,}/{c_files} (core_rt {core_rt:,}), Rust {r_loc:,}, "
         f"crates {present_named}/{named}, knowledge {kl_resolved}/{kl_total}, "
-        f"functions {moved}+{gone} filled / {open_} open, exceptions {len(ceiling_exceptions)}+{len(platform_only)}"
+        f"functions {moved}+{gone} filled / {open_} open, exceptions {len(ceiling_exceptions)}+{len(platform_only)}, "
+        f"known_failures {len(debt['known_failures'])}"
         + (f", prs {len(prs)}" if prs is not None else "")
     )
 

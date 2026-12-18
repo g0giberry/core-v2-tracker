@@ -45,12 +45,13 @@ class TrackerTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            total, count, plat, ceil_exc, plat_only = gt.c_budget(repo)
+            total, count, plat, ceil_exc, plat_only, cats, _ = gt.c_budget(repo)
             self.assertEqual(total, 1000)
             self.assertEqual(count, 4)
             self.assertEqual(plat, 18)
             self.assertEqual([x[0] for x in ceil_exc], ["engine/b.c", "engine/d.c"])
             self.assertEqual([x[0] for x in plat_only], ["engine/c.c"])
+            self.assertEqual(cats["other"], 1000)
 
     def test_crate_coverage_supports_assign_and_annassign(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -114,9 +115,39 @@ class TrackerTests(unittest.TestCase):
                 "14\tPEANUTS\tnote5\topen\t\t\t\n",
                 encoding="utf-8",
             )
-            counts, files = gt.knowledge_ledger(repo)
+            counts, files, per_file = gt.knowledge_ledger(repo)
             self.assertEqual(files, 1)
             self.assertEqual(counts, {"test": 1, "corpus": 1, "quirk": 1, "obsolete": 1, "open": 1})
+            self.assertEqual(per_file, {"vka_tex.c": (1, 5)})
+
+    def test_c_hotspots_and_guard_debt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "scripts").mkdir()
+            (repo / "tests").mkdir()
+            (repo / "scripts" / "driver_branch_baseline.json").write_text(
+                json.dumps({"ceilings": {"engine/gfx/a.c": 3}}), encoding="utf-8"
+            )
+            (repo / "scripts" / "hotpath_env_allowlist.tsv").write_text(
+                "path\treason\nengine/gfx/b.c\ttool\n", encoding="utf-8"
+            )
+            (repo / "tests" / "known_failures.tsv").write_text(
+                "mod\tarea\tkind\twhy\ntests/t.py\tapp\treal\tbroken\n", encoding="utf-8"
+            )
+            (repo / "scripts" / "rust_core_gate.py").write_text(
+                'FMT_PENDING = ["rt-config", "archives"]\n', encoding="utf-8"
+            )
+            debt = gt.guard_debt(repo)
+            self.assertEqual(debt["driver_branches"], 1)
+            self.assertEqual(len(debt["hotpath_env"]), 1)
+            self.assertEqual(len(debt["known_failures"]), 1)
+            self.assertEqual(debt["fmt_pending"], ["rt-config", "archives"])
+
+            hot = gt.c_hotspots(
+                {"engine/gfx/vka_tex.c": 500, "engine/host/tests/t.c": 900, "engine/peanuts/rt/a.cpp": 800},
+                {"vka_tex.c": (10, 12)},
+            )
+            self.assertEqual(hot, [("engine/gfx/vka_tex.c", 500, 10, 12)])
 
     def test_render_zero_point_escaping_and_done_note(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -145,7 +176,23 @@ class TrackerTests(unittest.TestCase):
 
             tracks = {
                 "done": {"text": "C retired.", "note": "Custom done note."},
-                "track": [{"id": "A", "title": "Thermal", "status": " Landed ", "updated": "2026-12-18", "note": "ok"}],
+                "track": [
+                    {
+                        "id": "A",
+                        "title": "Thermal",
+                        "updated": "2026-12-18",
+                        "done": ["bisect", "smoke"],
+                        "gaps": [],
+                        "deferred": ["optional"],
+                    },
+                    {
+                        "id": "D",
+                        "title": "HAL",
+                        "updated": "2026-12-18",
+                        "done": ["hal"],
+                        "gaps": ["active rg"],
+                    },
+                ],
                 "highlight": [{"updated": "2026-12-18", "text": "Highlight <1>"}],
                 "open_work": [{"text": "Open <item>"}],
             }
@@ -188,6 +235,9 @@ class TrackerTests(unittest.TestCase):
             self.assertIn("Highlight &lt;1&gt;", html_out)
             self.assertIn("Open &lt;item&gt;", html_out)
             self.assertIn("width:100%", html_out)
+            self.assertIn("width:50%", html_out)
+            self.assertIn("1 deferred (excluded from 100%)", html_out)
+            self.assertIn("active rg", html_out)
             self.assertIn('class="feed-item"', html_out)
             self.assertIn('<time class="ts"', html_out)
             self.assertIn('id="live-toggle"', html_out)

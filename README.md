@@ -10,11 +10,12 @@ Everything except one file is **computed from guard-enforced repo state** on eve
 
 | Section | Source | Why it cannot drift |
 |---|---|---|
-| C/C++ line budget, exceptions, platform guards | `scripts/c_subsystem_baseline.json` | the density ratchet guards it; `exception` marks ceiling exceptions and `platform_lines` marks x86_64/desktop replay guards |
-| Crate coverage | `LAYERS` in `scripts/check_crate_layers.py` | a new crate cannot land without declaring its layer |
-| Rust lines / share | `crates/**/*.rs` | measured directly and split into runtime/base, build, and tool/test groups |
+| Core C runtime burn-down, hotspots, exceptions, platform guards | `scripts/c_subsystem_baseline.json` | the density ratchet guards it; splits `engine/gfx` + `engine/host` from tests/SPV/C++ companion |
+| Crate scaffolding (`LAYERS`) | `LAYERS` in `scripts/check_crate_layers.py` | a new crate cannot land without declaring its layer |
+| Rust lines | `crates/**/*.rs` | measured directly and split into runtime/base, build, and tool/test groups |
 | Knowledge ledger | `peanuts-docs/development/core/ledger/**/*.tsv` | tracks C driver fixes and notes (`test`, `corpus`, `quirk`, `obsolete` vs `open`) |
 | Function ledger | `peanuts-docs/development/core/functions/**/*.tsv` | every C function or driver/switch branch removal must record where it went (`moved` / `gone`; CI requires 0 `open`) |
+| Guard debt & allowlists | `driver_branch_baseline.json`, `hotpath_env_allowlist.tsv`, `tests/known_failures.tsv`, `FMT_PENDING` | CI-enforced shrink-only allowlists and known failing tool tests |
 | Commit feed | `git log` of the checked-out rev | the branch is the changelog (PR state is not: davdxpx cherry-picks) |
 | Open PRs | GitHub `pulls?state=open` API (`--prs`) | live open PRs with author, draft/base badges, and `updated_at` timestamps |
 

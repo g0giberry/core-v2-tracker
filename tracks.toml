@@ -1,7 +1,7 @@
 # Manual content for the core-v2 migration tracker. Everything else on the page is
 # computed by generate_tracker.py from guard-enforced repo state, so it cannot drift.
-# Update this file when track results are posted in Discord; the page stamps its own
-# generation time and rev. Statuses: "not started" | "in progress" | "mostly landed" | "landed".
+# Tracks use explicit done / gaps / deferred checklists so progress percentages are
+# computed as len(done) / (len(done) + len(gaps)), keeping deferred items out of 100%.
 
 [done]
 text = """PLACEHOLDER - needs the maintainer's words. Draft: C runtime retired from the
@@ -11,44 +11,95 @@ note = "Placeholder: ask the maintainer what 'finished' means before sharing wid
 [[track]]
 id = "A"
 title = "Thermal forensics"
-status = "in progress"
 updated = "2026-12-17"
-note = "SMO bisect landed; ub_hazard case carried into the Rust planner. Next: Qualcomm thermal zones (deferred list)."
+done = [
+  "SMO v0.1.5 -> 0.2.x thermal/power bisect landed",
+  "LM3 RAM growth root causes isolated and fixed (DM_VK_IMG_FAMILY, g_pcl reclaim, dead-image eviction)",
+  "device_smoke.py ABBA, --soak, --simpleperf, and TOL calibration landed",
+]
+gaps = []
+deferred = [
+  "Qualcomm silicon thermal zones (cpuss/gpuss/ddr — vendor-specific, noisy)",
+  "KGSL gpu_busy_percentage (Adreno-only; gpu_busy_p50_ms in game.log is preferred)",
+  "/proc/<pid>/stat process CPU % (only if cross-tag CPU % gating is needed later)",
+]
 
 [[track]]
 id = "B"
 title = "Rust build engine / .pnk"
-status = "mostly landed"
 updated = "2026-12-18"
-note = "8 build crates on core-v2 (including nx-romfs), spvn.c removed, golden parity, in-place NSP/XCI + Trinity/Frostbite/KPKA/KTGL slice readers. Next: full direct-mode rebuild."
+done = [
+  "Shared pnk-* crates parse .pnk v1, verify signatures, and compile profile.bin in <10 ms",
+  "8 build crates on core-v2 (including nx-romfs)",
+  "spvn.c removed; golden SHA-256 parity active",
+  "In-place NSP/XCI + Trinity/Frostbite/KPKA/KTGL slice readers landed",
+]
+gaps = [
+  "Full direct-mode rebuild in core-v2",
+]
+deferred = [
+  "Retire remaining Python/C packer fallbacks after direct-mode cutover",
+]
 
 [[track]]
 id = "C"
 title = "EngineConfig / epochs"
-status = "landed"
 updated = "2026-12-17"
-note = "retire_by gates + epoch gates on core-v2."
+done = [
+  "Typed PnEngineConfig + lock-free PnLiveControls in rt-config",
+  "Hot-path getenv() denied across runtime (check_no_hotpath_env.py)",
+  "Universal Epoch Gates + retire_by enforcement landed on core-v2",
+]
+gaps = []
+deferred = [
+  "vka_replay.c env allowlist migration (0.T1)",
+  "[engine].preset runtime consumer in runtime.toml (if needed later)",
+]
 
 [[track]]
 id = "D"
 title = "Multi-GPU HAL / render graph"
-status = "in progress"
 updated = "2026-12-18"
-note = "B1/B2/B3 planner rules default-on, BCn C decoder & vka_holes.h dropped, rt-memory guest lookup live; shadow parity >=99.79% across 4 device/driver configs. Next: co-plan active execution (off-by-default switch); PR #45 capture sync."
+done = [
+  "rt-gpu-hal 6 backends & 0 driver branches outside HAL",
+  "Real Mali, PowerVR, Xclipse, and Adreno conformance passes",
+  "rt-memory, rt-texture, rt-pso, and rt-rendergraph B1/B2/B3 default-on",
+  "BCn C decoder & vka_holes.h dropped; rt-memory guest lookup live",
+  "Shadow parity >=99.79% across 4 device/driver configs",
+]
+gaps = [
+  "Co-plan & land active rendergraph execution (L1/L2/L6/C1, off-by-default switch)",
+  "Add rt-vk-backend and rt-nvn crates",
+  "PR #45 capture synchronization",
+  "Retire remaining C graphics monoliths (vka_tex.c, vka_draw.c, vka_pso.c, hle_nvn.c, vka_exec.c, vka_mem.c)",
+]
 
 [[track]]
 id = "E"
 title = "Companion / app shell"
-status = "landed"
 updated = "2026-12-17"
-note = "Done on core-v2; verified on AYN Thor."
+done = [
+  "rt-companion / PnCoreHostApi zero-idle-cost ABI landed",
+  "0 internal Class.forName reflection bridges (CI enforced)",
+  "CompanionDisplayController & app shell split verified on AYN Thor",
+]
+gaps = []
 
 [[track]]
 id = "F"
 title = "Conformance / testlab"
-status = "in progress"
 updated = "2026-12-18"
-note = "#16-#21 + desktop lavapipe lane (#46-#50) landed. Next: --inject on RG406V; Thor + RG406V Mali baselines."
+done = [
+  "Game-free conformance suite (#16-#21) & conformance-judge landed",
+  "Desktop Linux lavapipe lane (#46-#50) landed",
+  "Multi-GPU validation matrix (Adreno, Mali, Xclipse, PowerVR)",
+  "Certified device list (tests/testlab/certified.tsv)",
+]
+gaps = [
+  "--inject regression verification on RG406V",
+  "Thor + RG406V Mali baselines",
+  "Burn down tests/known_failures.tsv",
+]
 
 [[open_work]]
 text = "PR #45 (2026-12-17): capture synchronization - deliberately kept open (g0giberry)."
