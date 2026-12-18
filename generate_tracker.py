@@ -306,6 +306,65 @@ def guard_debt(repo: Path) -> dict:
     }
 
 
+def certified_devices(repo: Path) -> tuple[list[tuple[str, str, str]], list[tuple[str, str, str]]]:
+    """Return (physical_devices, all_profiles) from tests/testlab/certified.tsv."""
+    cert_path = repo / "tests" / "testlab" / "certified.tsv"
+    if not cert_path.is_file():
+        return [], []
+    all_rows: list[tuple[str, str, str]] = []
+    for line in cert_path.read_text(encoding="utf-8", errors="replace").splitlines()[1:]:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) >= 3:
+            all_rows.append((parts[0].strip(), parts[1].strip(), parts[2].strip()))
+    phys = [r for r in all_rows if not r[0].endswith("-sim")]
+    return phys, all_rows
+
+
+def importer_lines(files_map: dict[str, int]) -> tuple[int, int]:
+    """Return (lines, file_count) for engine/peanuts/import/ + pack_worker/."""
+    lines = count = 0
+    for path, n in files_map.items():
+        if path.startswith(("engine/peanuts/import/", "engine/peanuts/pack_worker/")):
+            lines += n
+            count += 1
+    return lines, count
+
+
+def track_machine_summary(
+    track_id: str,
+    c_cats: dict[str, int],
+    c_files_map: dict[str, int],
+    kl_open: int,
+    missing_crates: list[str],
+    debt: dict,
+    cert_phys: list[tuple[str, str, str]],
+) -> str:
+    """Return a concise machine-verified gap summary for a track, or empty string."""
+    kf = debt["known_failures"]
+    if track_id == "B":
+        imp_loc, imp_files = importer_lines(c_files_map)
+        imp_kf = sum(1 for _, area, _, _ in kf if area == "importer")
+        return f"C import/pack_worker: {imp_loc:,} lines ({imp_files} files) · {imp_kf} importer known failing test(s)"
+    if track_id == "C":
+        rtc_kf = sum(1 for _, area, _, _ in kf if "rt-config" in area)
+        return f"hotpath env allowlist: {len(debt['hotpath_env'])} · {rtc_kf} rt-config known failing test(s)"
+    if track_id == "D":
+        miss = ", ".join(missing_crates) or "none"
+        return (
+            f"engine/gfx: {c_cats['gfx']:,} lines · {kl_open:,} open ledger notes · "
+            f"missing crates: {miss} · driver branches outside HAL: {debt['driver_branches']}"
+        )
+    if track_id == "E":
+        app_kf = sum(1 for _, area, _, _ in kf if area in ("app", "rt-companion", "engine/peanuts"))
+        return f"{app_kf} app/companion known failing test(s)"
+    if track_id == "F":
+        names = ", ".join(m for _, m, _ in cert_phys) or "none"
+        return f"{len(cert_phys)} certified physical devices ({names}) · {len(kf)} known failing tool tests"
+    return ""
+
+
 def commits(repo: Path, n: int = 12) -> list[tuple[str, str, str, str]]:
     """Return [(full_hash, short_hash, committer_iso, subject), ...]."""
     out = git(repo, "log", f"-n{n}", "--format=%H\t%h\t%cI\t%s")
@@ -371,6 +430,7 @@ def render(repo: Path, tracks: dict, out: Path, prs_path: Path | None = None) ->
     kl_counts, kl_files, kl_per_file = knowledge_ledger(repo)
     hotspots = c_hotspots(c_files_map, kl_per_file, limit=10)
     debt = guard_debt(repo)
+    cert_phys, cert_all = certified_devices(repo)
     feed = commits(repo)
     prs, prs_hash = load_prs(prs_path)
 
@@ -393,56 +453,54 @@ def render(repo: Path, tracks: dict, out: Path, prs_path: Path | None = None) ->
     kl_pct = round(100 * kl_resolved / kl_total) if kl_total else 0
 
     track_list = tracks.get("track", [])
-    done_tracks = 0
     track_rows_html = []
     for t in track_list:
-        done_items = [str(x) for x in t.get("done", [])]
+        tid = str(t.get("id", "?"))
+        domain = str(t.get("domain", "open")).strip().lower()
+        domain_chip = '<span class="chip warn-chip">open-domain</span>' if domain == "open" else '<span class="chip">closed-domain</span>'
+        status = str(t.get("status", "in progress")).strip().lower()
+
+        guard_txt = track_machine_summary(tid, c_cats, c_files_map, kl_counts["open"], missing, debt, cert_phys)
+        guard_html = f'<p class="track-guard"><code>machine</code> {e(guard_txt)}</p>' if guard_txt else ""
+
         gap_items = [str(x) for x in t.get("gaps", [])]
+        unk_items = [str(x) for x in t.get("unknowns", [])]
+        ver_items = [str(x) for x in (t.get("verified") or t.get("done") or [])]
         def_items = [str(x) for x in t.get("deferred", [])]
-        if done_items or gap_items:
-            total_req = len(done_items) + len(gap_items)
-            width = round(100 * len(done_items) / total_req) if total_req else 0
-            if len(gap_items) == 0 and len(done_items) > 0:
-                status = "landed"
-            elif len(done_items) == 0:
-                status = "not started"
-            else:
-                status = "in progress"
-            pct_label = f'<span class="muted">{len(done_items)}/{total_req} · {width}%</span>'
-            gaps_html = ""
-            if gap_items:
-                gaps_lis = "".join(f"<li>{e(g)}</li>" for g in gap_items)
-                gaps_html = f'<ul class="gap-list">{gaps_lis}</ul>'
-            details_parts = []
-            if done_items:
-                done_lis = "".join(f"<li>{e(d)}</li>" for d in done_items)
-                details_parts.append(f"<p class=\"muted\"><strong>Done:</strong></p><ul>{done_lis}</ul>")
-            if def_items:
-                def_lis = "".join(f"<li>{e(d)}</li>" for d in def_items)
-                details_parts.append(
-                    f'<p class="muted"><strong>Deferred (excluded from 100%):</strong></p><ul>{def_lis}</ul>'
-                )
-            summary_txt = f"{len(done_items)} done" + (
-                f" · {len(def_items)} deferred (excluded from 100%)" if def_items else ""
-            )
+
+        gaps_html = ""
+        if gap_items:
+            gaps_lis = "".join(f"<li>{e(g)}</li>" for g in gap_items)
+            gaps_html = f'<p class="sub-label">Known gaps</p><ul class="gap-list">{gaps_lis}</ul>'
+
+        unk_html = ""
+        if unk_items:
+            unk_lis = "".join(f"<li>{e(u)}</li>" for u in unk_items)
+            unk_html = f'<p class="sub-label unk-label">Unverified / unknowns</p><ul class="unk-list">{unk_lis}</ul>'
+
+        details_parts = []
+        if ver_items:
+            ver_lis = "".join(f"<li>{e(v)}</li>" for v in ver_items)
+            details_parts.append(f'<p class="muted"><strong>Verified:</strong></p><ul>{ver_lis}</ul>')
+        if def_items:
+            def_lis = "".join(f"<li>{e(d)}</li>" for d in def_items)
+            details_parts.append(f'<p class="muted"><strong>Deferred:</strong></p><ul>{def_lis}</ul>')
+
+        details_html = ""
+        if details_parts:
+            summary_txt = f"{len(ver_items)} verified" + (f" · {len(def_items)} deferred" if def_items else "")
             details_html = f"<details><summary>{e(summary_txt)}</summary>{''.join(details_parts)}</details>"
-            track_rows_html.append(
-                f'<div class="track"><div class="trackhead"><strong>{e(str(t.get("id", "?")))} · '
-                f'{e(str(t.get("title", "")))}</strong><span class="chip">{e(status)}</span>'
-                f'{pct_label}<span class="muted">updated {e(str(t.get("updated", "?")))}</span></div>'
-                f'{bar(width)}{gaps_html}{details_html}</div>'
-            )
-        else:
-            status = str(t.get("status", "in progress")).strip().lower()
-            width = STATUS_WIDTH.get(status, 50)
-            track_rows_html.append(
-                f'<div class="track"><div class="trackhead"><strong>{e(str(t.get("id", "?")))} · '
-                f'{e(str(t.get("title", "")))}</strong><span class="chip">{e(status)}</span>'
-                f'<span class="muted">updated {e(str(t.get("updated", "?")))}</span></div>'
-                f'{bar(width)}<p class="muted">{e(str(t.get("note", "")))}</p></div>'
-            )
-        if status in ("landed", "done"):
-            done_tracks += 1
+
+        note_fallback = ""
+        if not (gap_items or unk_items or ver_items or def_items) and t.get("note"):
+            note_fallback = f'<p class="muted">{e(str(t.get("note", "")))}</p>'
+
+        track_rows_html.append(
+            f'<div class="track"><div class="trackhead"><strong>{e(tid)} · '
+            f'{e(str(t.get("title", "")))}</strong><span class="chip">{e(status)}</span>'
+            f'{domain_chip}<span class="muted">updated {e(str(t.get("updated", "?")))}</span></div>'
+            f'{guard_html}{gaps_html}{unk_html}{details_html}{note_fallback}</div>'
+        )
 
     done_cfg = tracks.get("done", {})
     done_text = str(done_cfg.get("text", "")).strip()
@@ -467,7 +525,7 @@ def render(repo: Path, tracks: dict, out: Path, prs_path: Path | None = None) ->
         (f"{fn_accounted}", f"removed C accounted · {open_} open"),
         (f"{len(debt['known_failures'])}", "known failing tool tests"),
         (f"{len(ceiling_exceptions)}", exc_sub),
-        (f"{done_tracks} / {len(track_list)}", "tracks landed (checklist)"),
+        (f"{len(cert_phys)}", f"certified devices · {len(cert_all)} testlab profiles"),
     ]
     tile_html = "\n".join(
         f'<div class="tile"><div class="big">{e(v)}</div><div class="muted">{e(l)}</div></div>'
@@ -603,8 +661,13 @@ section {{ margin: 14px 0; }}
 .bar {{ height: 10px; background: var(--border); border-radius: 6px; overflow: hidden; }}
 .bar > span {{ display: block; height: 100%; background: var(--accent); }}
 .track p, .trackhead .muted, .track details {{ font-size: 13px; }}
-.gap-list {{ margin: 6px 0 4px; padding-left: 18px; font-size: 13px; }}
+.gap-list {{ margin: 4px 0 4px; padding-left: 18px; font-size: 13px; }}
 .gap-list li {{ margin: 2px 0; }}
+.unk-list {{ margin: 4px 0 4px; padding-left: 18px; font-size: 13px; color: var(--muted); }}
+.unk-list li {{ margin: 2px 0; }}
+.track-guard {{ margin: 3px 0 4px; font-size: 12px; color: var(--muted); }}
+.sub-label {{ margin: 6px 0 2px; font-size: 12px; font-weight: 600; color: var(--fg); }}
+.unk-label {{ color: var(--warn); }}
 ul {{ margin: 6px 0; padding-left: 20px; }}
 li {{ margin: 4px 0; }}
 ul.feed {{ list-style: none; padding: 0; margin: 6px 0; }}
@@ -669,7 +732,7 @@ generated {e(generated_short)} · checks every 15 min · zero point:
 <code>scripts/c_subsystem_baseline.json</code> (C/C++ budget &amp; hotspots), <code>scripts/check_crate_layers.py</code> (crate plan),
 <code>crates/</code> (Rust lines), <code>peanuts-docs/development/core/ledger/</code> (knowledge ledger),
 <code>peanuts-docs/development/core/functions/</code> (function ledger), <code>scripts/hotpath_env_allowlist.tsv</code>,
-<code>tests/known_failures.tsv</code>, and <code>git log</code> (feed).
+<code>tests/known_failures.tsv</code>, <code>tests/testlab/certified.tsv</code>, and <code>git log</code> (feed).
 Track checklists, highlights, open work, and the done definition are manual in
 <a href="{TRACKER_URL}/blob/main/tracks.toml"><code>tracks.toml</code></a> and carry their own update dates.
 Regenerate: <code>python3 generate_tracker.py --repo &lt;core-v2 checkout&gt; --out site/index.html</code></footer>

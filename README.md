@@ -16,12 +16,15 @@ Everything except one file is **computed from guard-enforced repo state** on eve
 | Knowledge ledger | `peanuts-docs/development/core/ledger/**/*.tsv` | tracks C driver fixes and notes (`test`, `corpus`, `quirk`, `obsolete` vs `open`) |
 | Function ledger | `peanuts-docs/development/core/functions/**/*.tsv` | every C function or driver/switch branch removal must record where it went (`moved` / `gone`; CI requires 0 `open`) |
 | Guard debt & allowlists | `driver_branch_baseline.json`, `hotpath_env_allowlist.tsv`, `tests/known_failures.tsv`, `FMT_PENDING` | CI-enforced shrink-only allowlists and known failing tool tests |
+| Certified devices | `tests/testlab/certified.tsv` | physical & simulated testlab baseline devices |
 | Commit feed | `git log` of the checked-out rev | the branch is the changelog (PR state is not: davdxpx cherry-picks) |
 | Open PRs | GitHub `pulls?state=open` API (`--prs`) | live open PRs with author, draft/base badges, and `updated_at` timestamps |
 
-`tracks.toml` is the **only manual file**: the done definition, track A–F lines, open work,
-highlights. It carries update dates on the page. The done definition is a `PLACEHOLDER` until
-the maintainer states what "finished" means.
+`tracks.toml` is the **only manual file**: the done definition, track A–F `domain` (`open` vs
+`closed`), `gaps`, `unknowns`, `verified`, `deferred`, open work, and highlights. Percentage
+progress bars are reserved strictly for closed-domain machine metrics (`Knowledge ledger`,
+`Crate scaffolding`). The done definition is a `PLACEHOLDER` until the maintainer states what
+"finished" means.
 
 ## Run locally (read-only against a checkout)
 

@@ -149,6 +149,17 @@ class TrackerTests(unittest.TestCase):
             )
             self.assertEqual(hot, [("engine/gfx/vka_tex.c", 500, 10, 12)])
 
+            (repo / "tests" / "testlab").mkdir()
+            (repo / "tests" / "testlab" / "certified.tsv").write_text(
+                "device_key\tmodel\tgpu\tdriver\tram_gb\towner\tperf_mode\tnotes\n"
+                "powervr\tGoogle Pixel 10\tPowerVR\tPV\t12\tg0giberry\tdefault\tnote\n"
+                "powervr-sim\tGoogle Pixel 10\tPowerVR\tPV\t12\tg0giberry\tdefault\tsim\n",
+                encoding="utf-8",
+            )
+            phys, all_p = gt.certified_devices(repo)
+            self.assertEqual(len(phys), 1)
+            self.assertEqual(len(all_p), 2)
+
     def test_render_zero_point_escaping_and_done_note(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"
@@ -180,17 +191,22 @@ class TrackerTests(unittest.TestCase):
                     {
                         "id": "A",
                         "title": "Thermal",
+                        "domain": "open",
+                        "status": "verification open",
                         "updated": "2026-12-18",
-                        "done": ["bisect", "smoke"],
-                        "gaps": [],
+                        "verified": ["bisect", "smoke"],
+                        "gaps": ["automate smoke"],
+                        "unknowns": ["no LM3 soak on core-v2"],
                         "deferred": ["optional"],
                     },
                     {
-                        "id": "D",
-                        "title": "HAL",
+                        "id": "C",
+                        "title": "Config",
+                        "domain": "closed",
+                        "status": "landed",
                         "updated": "2026-12-18",
-                        "done": ["hal"],
-                        "gaps": ["active rg"],
+                        "verified": ["rt-config"],
+                        "gaps": [],
                     },
                 ],
                 "highlight": [{"updated": "2026-12-18", "text": "Highlight <1>"}],
@@ -234,10 +250,14 @@ class TrackerTests(unittest.TestCase):
             self.assertIn("shrink &lt;c&gt;", html_out)
             self.assertIn("Highlight &lt;1&gt;", html_out)
             self.assertIn("Open &lt;item&gt;", html_out)
-            self.assertIn("width:100%", html_out)
-            self.assertIn("width:50%", html_out)
-            self.assertIn("1 deferred (excluded from 100%)", html_out)
-            self.assertIn("active rg", html_out)
+            self.assertIn("open-domain", html_out)
+            self.assertIn("closed-domain", html_out)
+            self.assertIn("Unverified / unknowns", html_out)
+            self.assertIn("no LM3 soak on core-v2", html_out)
+            self.assertIn("automate smoke", html_out)
+            self.assertIn("2 verified · 1 deferred", html_out)
+            tracks_section = html_out.split("<h2>Tracks", 1)[1].split("<h2>Highlights", 1)[0]
+            self.assertNotIn('class="bar"', tracks_section)
             self.assertIn('class="feed-item"', html_out)
             self.assertIn('<time class="ts"', html_out)
             self.assertIn('id="live-toggle"', html_out)
