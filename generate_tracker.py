@@ -496,7 +496,7 @@ def render(repo: Path, tracks: dict, out: Path, prs_path: Path | None = None) ->
             note_fallback = f'<p class="muted">{e(str(t.get("note", "")))}</p>'
 
         track_rows_html.append(
-            f'<div class="track"><div class="trackhead"><strong>{e(tid)} · '
+            f'<div class="track" id="sec-track-{e(tid)}"><div class="trackhead"><strong>{e(tid)} · '
             f'{e(str(t.get("title", "")))}</strong><span class="chip">{e(status)}</span>'
             f'{domain_chip}<span class="muted">updated {e(str(t.get("updated", "?")))}</span></div>'
             f'<div class="track-body">{guard_html}{gaps_html}{unk_html}{details_html}{note_fallback}</div></div>'
@@ -513,23 +513,82 @@ def render(repo: Path, tracks: dict, out: Path, prs_path: Path | None = None) ->
         d_files = c_files - zp_files
         d_rt = core_rt - zp_core_rt
         rt_delta_note = f" ({d_rt:+,} vs zero point)"
+        rt_delta_short = f" ({d_rt:+,})"
         c_delta_note = f" · {d_lines:+,} lines, {d_files:+,} files vs zero point"
     else:
         rt_delta_note = ""
+        rt_delta_short = ""
         c_delta_note = ""
 
-    exc_sub = "C baseline exceptions" + (f" · {len(platform_only)} plat-only" if platform_only else "")
+    cert_short_names = ", ".join(m for _, m, _ in cert_phys) or "none"
+    exc_sub = (
+        f"temp Rust bridges · +{len(platform_only)} x86_64 guards"
+        if platform_only
+        else "temp Rust bridges above C ceiling"
+    )
     tiles = [
-        (f"{core_rt:,}", "Core C runtime · engine/gfx + host"),
-        (f"{kl_resolved:,} / {kl_total:,}", f"knowledge ledger resolved ({kl_pct}%)"),
-        (f"{fn_accounted}", f"removed C accounted · {open_} open"),
-        (f"{len(debt['known_failures'])}", "known failing tool tests"),
-        (f"{len(ceiling_exceptions)}", exc_sub),
-        (f"{len(cert_phys)}", f"certified devices · {len(cert_all)} testlab profiles"),
+        (
+            f"{core_rt:,}",
+            "↓ toward 0",
+            "",
+            "Core C runtime",
+            f"engine/gfx + host lines to retire{rt_delta_short}",
+            "sec-core-c",
+            "Remaining C lines in engine/gfx and engine/host (excluding tests, SPV headers, and C++ companion) targeted for Rust migration.",
+        ),
+        (
+            f"{kl_resolved:,} / {kl_total:,}",
+            f"↑ {kl_pct}%",
+            "up",
+            "Driver fixes triaged",
+            f"{kl_counts['open']:,} historical notes still open",
+            "sec-knowledge",
+            "Historical driver workarounds and PEANUTS notes in engine/gfx that must be accounted for before their C files can be deleted.",
+        ),
+        (
+            f"{fn_accounted}",
+            f"↑ · {open_} open",
+            "up" if open_ == 0 else "",
+            "Removed C logged",
+            f"{moved} moved to Rust · {gone} dead",
+            "sec-functions",
+            "Removed C functions and driver/switch branches logged in the function ledger. CI requires 0 unaccounted (open) removals.",
+        ),
+        (
+            f"{len(debt['known_failures'])}",
+            "↓ toward 0",
+            "",
+            "Failing legacy tests",
+            "shrink-only debt in known_failures.tsv",
+            "sec-debt",
+            "Old Python/host tool tests failing after core-v2 refactors. CI treats this list as shrink-only until every test is updated.",
+        ),
+        (
+            f"{len(ceiling_exceptions)}",
+            "↓ toward 0",
+            "",
+            "C growth exceptions",
+            exc_sub,
+            "sec-functions",
+            "C files temporarily granted extra lines above the line ratchet for Rust FFI bridges or shadow hooks (plus desktop x86_64 #ifdef guards).",
+        ),
+        (
+            f"{len(cert_phys)}",
+            "↑ more GPUs",
+            "up",
+            "Certified devices",
+            f"{len(cert_all)} profiles ({cert_short_names})",
+            "sec-track-F",
+            "Physical devices registered in tests/testlab/certified.tsv with passing native + simulated-Mali conformance baselines.",
+        ),
     ]
     tile_html = "\n".join(
-        f'<div class="tile"><div class="big">{e(v)}</div><div class="muted">{e(l)}</div></div>'
-        for v, l in tiles
+        f'<a class="tile" href="#{e(anchor)}" title="{e(tip)}">'
+        f'<div class="tile-top"><div class="big">{e(v)}</div>'
+        f'<span class="goal {e(g_cls)}">{e(g_txt)}</span></div>'
+        f'<div class="tile-label">{e(lbl)}</div>'
+        f'<div class="tile-sub">{e(sub)}</div></a>'
+        for v, g_txt, g_cls, lbl, sub, anchor, tip in tiles
     )
 
     hotspot_html = "\n".join(
@@ -651,8 +710,16 @@ section {{ margin: 14px 0; }}
         padding: 10px 12px; background: var(--surface); }}
 .done.warn {{ border-left-color: var(--warn); }}
 .done p {{ margin: 4px 0 0; }}
-.tiles {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; }}
-.tile {{ border: 1px solid var(--border); border-radius: 6px; padding: 10px 12px; background: var(--surface); }}
+.tiles {{ display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }}
+.tile {{ display: block; color: inherit; text-decoration: none; border: 1px solid var(--border);
+         border-radius: 6px; padding: 10px 12px; background: var(--surface); transition: border-color 0.15s; }}
+.tile:hover {{ border-color: var(--accent); text-decoration: none; }}
+.tile-top {{ display: flex; justify-content: space-between; align-items: baseline; gap: 6px; flex-wrap: wrap; }}
+.goal {{ font-size: 11px; color: var(--muted); border: 1px solid var(--border); border-radius: 999px;
+         padding: 0 7px; white-space: nowrap; }}
+.goal.up {{ color: var(--ok); border-color: color-mix(in srgb, var(--ok) 40%, var(--border)); }}
+.tile-label {{ font-size: 13px; font-weight: 600; margin-top: 4px; }}
+.tile-sub {{ font-size: 12px; color: var(--muted); margin-top: 2px; line-height: 1.35; }}
 .big {{ font-size: 22px; font-weight: 650; font-variant-numeric: tabular-nums; }}
 .track {{ margin: 16px 0; }}
 .trackhead {{ display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 4px; }}
@@ -705,17 +772,17 @@ generated {e(generated_short)} · checks every 15 min · zero point:
 </section>
 <section>
 <h2>Computed from repo guards <span class="chip">machine</span></h2>
-<div class="track"><div class="trackhead"><strong>Core C runtime burn-down</strong><span class="muted">{core_rt:,} lines{e(rt_delta_note)}</span></div>
+<div class="track" id="sec-core-c"><div class="trackhead"><strong>Core C runtime burn-down</strong><span class="muted">{core_rt:,} lines{e(rt_delta_note)}</span></div>
 <div class="track-body"><p class="muted"><code>engine/gfx</code> ({c_cats['gfx']:,}) + <code>engine/host</code> ({c_cats['host']:,}). Other C/C++: {c_cats['other']:,} companion/import/mods · {c_cats['tests']:,} tests · {c_cats['spv']:,} embedded SPV = {c_total:,} total (+{plat_total} platform lines{e(c_delta_note)}). Rust: {r_loc:,} lines across {r_crates} crates ({r_groups['runtime']:,} runtime/base · {r_groups['build']:,} build · {r_groups['tool']:,} tool/test).</p>
 <details><summary>Top {len(hotspots)} remaining C runtime hotspots</summary><ul>{hotspot_html}</ul></details></div></div>
-<div class="track"><div class="trackhead"><strong>Knowledge ledger (C driver fixes &amp; notes)</strong><span class="muted">{kl_resolved:,} / {kl_total:,} · {kl_pct}%</span></div>
+<div class="track" id="sec-knowledge"><div class="trackhead"><strong>Knowledge ledger (C driver fixes &amp; notes)</strong><span class="muted">{kl_resolved:,} / {kl_total:,} · {kl_pct}%</span></div>
 <div class="track-body">{bar(kl_pct)}<p class="muted">{kl_counts['test']} test · {kl_counts['corpus']} corpus · {kl_counts['quirk']} quirk · {kl_counts['obsolete']} obsolete · {kl_counts['open']:,} open across {kl_files} files in <code>peanuts-docs/development/core/ledger/</code>.</p></div></div>
 <div class="track"><div class="trackhead"><strong>Crate scaffolding (<code>LAYERS</code>)</strong><span class="muted">{present_named} / {named} · {covered}%</span></div>
 <div class="track-body">{bar(covered)}<p class="muted">Workspace crate presence in <code>scripts/check_crate_layers.py</code> (not C retirement). Missing: {missing_txt}.{extra_txt}</p></div></div>
-<div class="track"><div class="trackhead"><strong>Function ledger (removed C)</strong>{fn_chip}<span class="muted">{fn_accounted} accounted ({moved} moved · {gone} gone) · {open_} open · {fn_files} files</span></div>
+<div class="track" id="sec-functions"><div class="trackhead"><strong>Function ledger (removed C)</strong>{fn_chip}<span class="muted">{fn_accounted} accounted ({moved} moved · {gone} gone) · {open_} open · {fn_files} files</span></div>
 <div class="track-body"><p class="muted">Every removed C function or driver/switch branch must be recorded in <code>peanuts-docs/development/core/functions/</code>; CI requires 0 open.</p>
 <details><summary>{len(ceiling_exceptions)} baseline ceiling exceptions + {len(platform_only)} platform-guard-only entries</summary><ul>{exc_html}</ul></details></div></div>
-<div class="track"><div class="trackhead"><strong>Guard debt &amp; allowlists</strong><span class="muted">driver branches outside HAL: {debt['driver_branches']} · hotpath env: {len(debt['hotpath_env'])} · rustfmt pending: {len(debt['fmt_pending'])} · known failing tests: {len(debt['known_failures'])}</span></div>
+<div class="track" id="sec-debt"><div class="trackhead"><strong>Guard debt &amp; allowlists</strong><span class="muted">driver branches outside HAL: {debt['driver_branches']} · hotpath env: {len(debt['hotpath_env'])} · rustfmt pending: {len(debt['fmt_pending'])} · known failing tests: {len(debt['known_failures'])}</span></div>
 <div class="track-body"><details><summary>View allowlists &amp; known failing tool tests</summary><ul>{debt_html}</ul></details></div></div>
 </section>
 <section>
