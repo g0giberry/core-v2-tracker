@@ -24,11 +24,12 @@ concurrency:
   group: pages
   cancel-in-progress: false
 jobs:
-  publish:
+  build:
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+    outputs:
+      skip: ${{ steps.tip.outputs.skip }}
+      tip: ${{ steps.tip.outputs.tip }}
+      state: ${{ steps.tip.outputs.state }}
     steps:
       - uses: actions/checkout@v4
 
@@ -95,16 +96,24 @@ jobs:
         with:
           path: site
 
+  deploy:
+    needs: build
+    if: needs.build.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
       - id: deployment
-        if: steps.tip.outputs.skip != 'true'
         uses: actions/deploy-pages@v4
 
+      - uses: actions/checkout@v4
+
       - name: record the published rev
-        if: steps.tip.outputs.skip != 'true'
         run: |
           set -euo pipefail
-          TIP="${{ steps.tip.outputs.tip }}"
-          STATE="${{ steps.tip.outputs.state }}"
+          TIP="${{ needs.build.outputs.tip }}"
+          STATE="${{ needs.build.outputs.state }}"
           if [ -f .last-rev ] && [ "$(cat .last-rev)" = "$STATE" ]; then
             exit 0
           fi
