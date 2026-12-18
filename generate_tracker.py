@@ -415,6 +415,40 @@ def load_prs(prs_path: Path | None) -> tuple[list[dict] | None, str]:
     return prs, prs_hash
 
 
+def load_done(repo: Path, tracks: dict) -> tuple[str, list[str], str, str | None]:
+    """Return (text, items, note, repo_rel_path_or_None) for the Done definition."""
+    done_cfg = tracks.get("done", {})
+    candidates: list[str] = []
+    if done_cfg.get("file"):
+        candidates.append(str(done_cfg["file"]).strip())
+    candidates.extend(
+        [
+            "peanuts-docs/development/core/done.md",
+            "peanuts-docs/development/core/goals.md",
+            "peanuts-docs/development/core/DONE.md",
+        ]
+    )
+    for rel in candidates:
+        p = repo / rel
+        if p.is_file():
+            para: list[str] = []
+            items: list[str] = []
+            for raw in p.read_text(encoding="utf-8", errors="replace").splitlines():
+                s = raw.strip()
+                if not s or s.startswith("#"):
+                    continue
+                if s.startswith(("- ", "* ")):
+                    items.append(s[2:].strip())
+                elif not items:
+                    para.append(s)
+            text = " ".join(para).strip() or f"See {rel}."
+            return text, items, f"Read from {rel} on {BRANCH}.", rel
+    text = str(done_cfg.get("text", "")).strip()
+    items = [str(x).strip() for x in done_cfg.get("items", []) if str(x).strip()]
+    note = str(done_cfg.get("note", "")).strip()
+    return text, items, note, None
+
+
 def bar(pct: int) -> str:
     pct = max(0, min(100, pct))
     return f'<div class="bar"><span style="width:{pct}%"></span></div>'
@@ -502,9 +536,7 @@ def render(repo: Path, tracks: dict, out: Path, prs_path: Path | None = None) ->
             f'<div class="track-body">{guard_html}{gaps_html}{unk_html}{details_html}{note_fallback}</div></div>'
         )
 
-    done_cfg = tracks.get("done", {})
-    done_text = str(done_cfg.get("text", "")).strip()
-    done_note = str(done_cfg.get("note", "")).strip()
+    done_text, done_items, done_note, done_file = load_done(repo, tracks)
     placeholder = done_text.upper().startswith("PLACEHOLDER")
 
     if zp is not None:
@@ -665,14 +697,26 @@ def render(repo: Path, tracks: dict, out: Path, prs_path: Path | None = None) ->
 
     open_html = "\n".join(f"<li>{e(str(o.get('text', '')))}</li>" for o in tracks.get("open_work", []))
 
+    done_chip = '<span class="chip">machine</span>' if done_file else '<span class="chip">maintainer</span>'
+    done_list_html = ""
+    if done_items:
+        done_list_html = '<ul class="done-list">' + "".join(f"<li>{e(x)}</li>" for x in done_items) + "</ul>"
     note_html = ""
-    if done_note:
+    if done_file:
+        note_html = (
+            f'<p class="muted">Read from <a href="https://github.com/{REPO_SLUG}/blob/{BRANCH_NAME}/{e(done_file)}">'
+            f"<code>{e(done_file)}</code></a> on {e(BRANCH)}.</p>"
+        )
+    elif done_note:
         note_html = f'<p class="muted">{e(done_note)}</p>'
     elif placeholder:
         note_html = '<p class="muted">Placeholder: the maintainer has not set the wording yet.</p>'
 
     done_cls = "done warn" if placeholder else "done"
-    done_block = f'<section class="{done_cls}"><strong>Done — definition</strong><p>{e(done_text)}</p>{note_html}</section>'
+    done_block = (
+        f'<section class="{done_cls}"><strong>Done — definition {done_chip}</strong>'
+        f"<p>{e(done_text)}</p>{done_list_html}{note_html}</section>"
+    )
 
     missing_txt = ", ".join(e(m) for m in missing) or "none"
     extra_txt = f" Unlisted in LAYERS: {', '.join(e(x) for x in extra)}." if extra else ""
@@ -724,6 +768,8 @@ section {{ margin: 14px 0; }}
         padding: 10px 12px; background: var(--surface); }}
 .done.warn {{ border-left-color: var(--warn); }}
 .done p {{ margin: 4px 0 0; }}
+.done-list {{ margin: 6px 0 4px; padding-left: 18px; font-size: 14px; }}
+.done-list li {{ margin: 3px 0; }}
 .tiles {{ display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }}
 .tile {{ display: block; color: inherit; text-decoration: none; border: 1px solid var(--border);
          border-radius: 6px; padding: 10px 12px; background: var(--surface); transition: border-color 0.15s; }}

@@ -20,11 +20,11 @@ Everything except one file is **computed from guard-enforced repo state** on eve
 | Commit feed | `git log` of the checked-out rev | the branch is the changelog (PR state is not: davdxpx cherry-picks) |
 | Open PRs | GitHub `pulls?state=open` API (`--prs`) | live open PRs with author, draft/base badges, and `updated_at` timestamps |
 
-`tracks.toml` is the **only manual file**: the done definition, track A–F `domain` (`open` vs
-`closed`), `gaps`, `unknowns`, `verified`, `deferred`, open work, and highlights. Percentage
-progress bars are reserved strictly for closed-domain machine metrics (`Knowledge ledger`,
-`Crate scaffolding`). The done definition is a `PLACEHOLDER` until the maintainer states what
-"finished" means.
+`tracks.toml` is the **only manual file**: the done definition (seeded from `davdxpx`'s wording,
+and automatically read from `peanuts-docs/development/core/` once checked in), track A–F
+`domain` (`open` vs `closed`), `gaps`, `unknowns`, `verified`, `deferred`, open work, and
+highlights. Percentage progress bars are reserved strictly for closed-domain machine metrics
+(`Knowledge ledger`, `Crate scaffolding`).
 
 ## Run locally (read-only against a checkout)
 
@@ -63,6 +63,5 @@ Published at <https://g0giberry.github.io/core-v2-tracker/>.
 
 ## Open items before sharing
 
-- Replace the `PLACEHOLDER` done definition in `tracks.toml` with the maintainer's wording.
 - Confirm whether a GitHub Projects board is also wanted (different tool: tasks, not migration state).
 - Post nothing in Discord without the owner's explicit go-ahead.

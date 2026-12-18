@@ -4,9 +4,13 @@
 # gaps, unknowns, verified items, and deferred items without fake % progress bars.
 
 [done]
-text = """PLACEHOLDER - needs the maintainer's words. Draft: C runtime retired from the
-line ratchet; parity conformance on 4+ devices; lands in a core-0.1.x / next release."""
-note = "Placeholder: ask the maintainer what 'finished' means before sharing widely."
+text = "Every runtime part is switched over to Rust and its replaced C is deleted, the frame corpus passes on Mali and Adreno for every part, and the visible goals for 0.1.6 hold:"
+items = [
+  "Runtime cutover: every runtime part switched to Rust and its replaced C deleted (function ledger complete, C budget at its end state)",
+  "Frame corpus passes on Mali and Adreno for every part",
+  "Visible 0.1.6 goals: no black objects on Mali's system driver in the games we test; MvDK at full speed on an 8 GB Mali handheld; Scarlet building from its NSP in minutes",
+]
+note = "Defined by davdxpx (XOLO), 2026-12-18. Will read directly from peanuts-docs/development/core/ once checked in."
 
 [[track]]
 id = "A"

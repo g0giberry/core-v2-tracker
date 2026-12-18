@@ -186,7 +186,7 @@ class TrackerTests(unittest.TestCase):
             subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "shrink <c>"], check=True)
 
             tracks = {
-                "done": {"text": "C retired.", "note": "Custom done note."},
+                "done": {"text": "C retired.", "items": ["Goal 1", "Goal 2"], "note": "Custom done note."},
                 "track": [
                     {
                         "id": "A",
@@ -244,7 +244,18 @@ class TrackerTests(unittest.TestCase):
             html_out = out.read_text(encoding="utf-8")
             self.assertIn('<section class="done">', html_out)
             self.assertNotIn('class="done "', html_out)
+            self.assertIn('class="done-list"', html_out)
+            self.assertIn("Goal 1", html_out)
             self.assertIn("Custom done note.", html_out)
+
+            # Verify repo-backed done file overrides tracks.toml when present
+            done_md = repo / "peanuts-docs" / "development" / "core" / "done.md"
+            done_md.parent.mkdir(parents=True)
+            done_md.write_text("# Done\n\nRepo summary.\n- Item A\n- Item B\n", encoding="utf-8")
+            text_r, items_r, _, rel_r = gt.load_done(repo, tracks)
+            self.assertEqual(text_r, "Repo summary.")
+            self.assertEqual(items_r, ["Item A", "Item B"])
+            self.assertEqual(rel_r, "peanuts-docs/development/core/done.md")
             self.assertIn("-20 lines, +0 files vs zero point", html_out)
             self.assertIn("x86_64 &lt;guard&gt;", html_out)
             self.assertIn("shrink &lt;c&gt;", html_out)
