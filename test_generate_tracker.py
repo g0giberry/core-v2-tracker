@@ -256,6 +256,12 @@ class TrackerTests(unittest.TestCase):
             self.assertIn("no LM3 soak on core-v2", html_out)
             self.assertIn("automate smoke", html_out)
             self.assertIn("2 verified · 1 deferred", html_out)
+            self.assertIn('id="since-bar"', html_out)
+            self.assertIn('id="mark-read"', html_out)
+            self.assertIn('data-core-rt="0"', html_out)
+            self.assertIn('data-kl-resolved="0"', html_out)
+            self.assertIn('data-commit="', html_out)
+            self.assertIn('data-pr-updated="', html_out)
             tracks_section = html_out.split("<h2>Tracks", 1)[1].split("<h2>Highlights", 1)[0]
             self.assertNotIn('class="bar"', tracks_section)
             self.assertIn('class="feed-item"', html_out)

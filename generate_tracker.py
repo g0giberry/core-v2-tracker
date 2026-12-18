@@ -630,7 +630,8 @@ def render(repo: Path, tracks: dict, out: Path, prs_path: Path | None = None) ->
                 badge_html = " ".join(badges)
                 pr_url = p["html_url"] or f"https://github.com/{REPO_SLUG}/pull/{p['number']}"
                 pr_items.append(
-                    f'<li class="feed-item"><div class="feed-meta">'
+                    f'<li class="feed-item" data-pr="{p["number"]}" data-pr-updated="{e(p["updated_iso"])}">'
+                    f'<div class="feed-meta">'
                     f'<a href="{e(pr_url)}"><code>#{p["number"]}</code></a>'
                     f'<span>{e(p["author"])}</span>'
                     f'{badge_html}'
@@ -648,7 +649,7 @@ def render(repo: Path, tracks: dict, out: Path, prs_path: Path | None = None) ->
     for fh, sh, c_iso_raw, subj in feed:
         c_iso, c_short, c_full = to_utc_iso(c_iso_raw)
         commit_items.append(
-            f'<li class="feed-item"><div class="feed-meta">'
+            f'<li class="feed-item" data-commit="{e(fh)}"><div class="feed-meta">'
             f'<a href="https://github.com/{REPO_SLUG}/commit/{e(fh)}"><code>{e(sh[:7])}</code></a>'
             f'<time class="ts" datetime="{e(c_iso)}" title="{e(c_full)}">{e(c_short)}</time>'
             f'</div><div class="feed-title">{e(subj)}</div></li>'
@@ -705,6 +706,12 @@ code {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 
              padding: 1px 9px; cursor: pointer; vertical-align: baseline; }}
 .live-btn::before {{ content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }}
 .live-btn[aria-pressed="true"]::before {{ background: var(--ok); }}
+.mark-btn::before {{ display: none; }}
+.since-bar {{ display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+              margin: 0 0 12px; padding: 8px 12px;
+              border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border));
+              border-left: 4px solid var(--accent); border-radius: 6px; background: var(--surface); font-size: 13px; }}
+.since-bar[hidden] {{ display: none; }}
 section {{ margin: 14px 0; }}
 .done {{ border: 1px solid var(--border); border-left: 4px solid var(--accent); border-radius: 6px;
         padding: 10px 12px; background: var(--surface); }}
@@ -741,6 +748,7 @@ li {{ margin: 4px 0; }}
 ul.feed {{ list-style: none; padding: 0; margin: 6px 0; }}
 .feed-item {{ margin: 0; padding: 8px 0; border-bottom: 1px solid var(--border); }}
 .feed-item:last-child {{ border-bottom: none; }}
+.feed-item.is-new {{ border-left: 2px solid var(--accent); padding-left: 10px; }}
 .feed-meta {{ display: flex; align-items: baseline; gap: 6px 8px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }}
 .feed-title {{ font-size: 14px; line-height: 1.4; margin-top: 2px; overflow-wrap: anywhere; }}
 details {{ margin: 6px 0; }}
@@ -756,7 +764,7 @@ footer {{ margin-top: 26px; padding-top: 10px; border-top: 1px solid var(--borde
 }}
 </style>
 </head>
-<body data-rev="{e(full_rev)}" data-generated="{e(generated_iso)}" data-prs-hash="{e(prs_hash)}">
+<body data-rev="{e(full_rev)}" data-generated="{e(generated_iso)}" data-prs-hash="{e(prs_hash)}" data-core-rt="{core_rt}" data-kl-resolved="{kl_resolved}" data-known-failures="{len(debt['known_failures'])}">
 <header>
 <h1>core-v2 migration tracker</h1>
 <p class="stamp"><a href="https://github.com/{REPO_SLUG}/tree/{BRANCH_NAME}">{e(BRANCH)}</a> @
@@ -766,6 +774,7 @@ generated {e(generated_short)} · checks every 15 min · zero point:
 <a href="https://github.com/{REPO_SLUG}/releases/tag/{e(ZERO_POINT)}"><code>{e(ZERO_POINT)}</code></a> ·
 <button type="button" class="live-btn" id="live-toggle" aria-pressed="true" title="Poll meta.json every 60s while tab is visible">live: on</button></p>
 </header>
+<div class="since-bar" id="since-bar" hidden><span id="since-text"></span><button type="button" class="live-btn mark-btn" id="mark-read">Mark read</button></div>
 {done_block}
 <section class="tiles">
 {tile_html}
@@ -827,6 +836,84 @@ Regenerate: <code>python3 generate_tracker.py --repo &lt;core-v2 checkout&gt; --
   }}
   fmtTimes();
   setInterval(fmtTimes, 60000);
+
+  const SEEN_KEY = "tracker_seen_v1";
+  const sinceBar = document.getElementById("since-bar");
+  const sinceText = document.getElementById("since-text");
+  const markBtn = document.getElementById("mark-read");
+  const commitEls = Array.from(document.querySelectorAll("li[data-commit]"));
+  const prEls = Array.from(document.querySelectorAll("li[data-pr]"));
+
+  function snapshotNow() {{
+    const ds = document.body.dataset;
+    const prs = {{}};
+    prEls.forEach((el) => {{ prs[el.dataset.pr] = el.dataset.prUpdated || ""; }});
+    return {{
+      at: Date.now(),
+      commits: commitEls.map((el) => el.dataset.commit),
+      prs,
+      coreRt: Number(ds.coreRt || 0),
+      klResolved: Number(ds.klResolved || 0),
+      kf: Number(ds.knownFailures || 0),
+    }};
+  }}
+
+  function fmtAgo(ms) {{
+    const mins = Math.max(1, Math.round((Date.now() - ms) / 60000));
+    if (mins < 60) return mins + "m ago";
+    if (mins < 1440) return Math.floor(mins / 60) + "h ago";
+    return Math.floor(mins / 1440) + "d ago";
+  }}
+
+  try {{
+    const raw = localStorage.getItem(SEEN_KEY);
+    if (!raw) {{
+      localStorage.setItem(SEEN_KEY, JSON.stringify(snapshotNow()));
+    }} else if (sinceBar && sinceText) {{
+      const prev = JSON.parse(raw);
+      const seenCommits = new Set(prev.commits || []);
+      const prevPrs = prev.prs || {{}};
+      let newCommits = 0;
+      let newPrs = 0;
+      commitEls.forEach((el) => {{
+        if (!seenCommits.has(el.dataset.commit)) {{
+          el.classList.add("is-new");
+          newCommits += 1;
+        }}
+      }});
+      prEls.forEach((el) => {{
+        const id = el.dataset.pr;
+        if (!(id in prevPrs) || prevPrs[id] !== (el.dataset.prUpdated || "")) {{
+          el.classList.add("is-new");
+          newPrs += 1;
+        }}
+      }});
+      const cur = snapshotNow();
+      const parts = [];
+      if (newCommits > 0) {{
+        const plus = newCommits === commitEls.length && commitEls.length > 0 ? "+" : "";
+        parts.push(newCommits + plus + " new commit" + (newCommits === 1 && !plus ? "" : "s"));
+      }}
+      if (newPrs > 0) parts.push(newPrs + " updated PR" + (newPrs === 1 ? "" : "s"));
+      const dRt = cur.coreRt - Number(prev.coreRt || cur.coreRt);
+      if (dRt !== 0) parts.push("Core C " + (dRt > 0 ? "+" : "") + dRt.toLocaleString() + " lines");
+      const dKl = cur.klResolved - Number(prev.klResolved || cur.klResolved);
+      if (dKl !== 0) parts.push("Ledger " + (dKl > 0 ? "+" : "") + dKl);
+      const dKf = cur.kf - Number(prev.kf || cur.kf);
+      if (dKf !== 0) parts.push("Tests " + (dKf > 0 ? "+" : "") + dKf);
+      if (parts.length > 0) {{
+        sinceText.textContent = "Since last visit (" + fmtAgo(prev.at || Date.now()) + "): " + parts.join(" · ");
+        sinceBar.hidden = false;
+      }}
+    }}
+    if (markBtn) {{
+      markBtn.addEventListener("click", () => {{
+        try {{ localStorage.setItem(SEEN_KEY, JSON.stringify(snapshotNow())); }} catch (_) {{}}
+        document.querySelectorAll(".feed-item.is-new").forEach((el) => el.classList.remove("is-new"));
+        if (sinceBar) sinceBar.hidden = true;
+      }});
+    }}
+  }} catch (_) {{}}
 
   const btn = document.getElementById("live-toggle");
   if (!btn || location.protocol === "file:") {{

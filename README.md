@@ -48,6 +48,9 @@ ledgers, the crate tree, and `git log`, and writes only the `--out` file.
 - **Live browser refresh**: `site/index.html` polls `meta.json` every 60 seconds while the tab is
   visible (toggleable via `live: on/off` in the header) and reloads automatically when a new
   publish lands.
+- **Since last visit (`localStorage`)**: remembers the last snapshot you marked read (across
+  closed tabs and unattended auto-reloads) and shows a compact one-line summary bar + thin
+  left accent on new commits and updated PRs until you click `Mark read`.
 - **On push to `main`** (when `generate_tracker.py`, `tracks.toml`, `test_generate_tracker.py`,
   or the workflow itself changes) or **`workflow_dispatch`**: always rebuilds and deploys
   even if `core-v2` has not moved.
