@@ -712,10 +712,10 @@ def render(repo: Path, tracks: dict, out: Path, prs_path: Path | None = None) ->
     elif placeholder:
         note_html = '<p class="muted">Placeholder: the maintainer has not set the wording yet.</p>'
 
-    done_cls = "done warn" if placeholder else "done"
+    done_cls = "done-details warn" if placeholder else "done-details"
     done_block = (
-        f'<section class="{done_cls}"><strong>Done — definition {done_chip}</strong>'
-        f"<p>{e(done_text)}</p>{done_list_html}{note_html}</section>"
+        f'<details class="{done_cls}"><summary>Done definition for 0.1.6 {done_chip}</summary>'
+        f'<div class="done-body"><p>{e(done_text)}</p>{done_list_html}{note_html}</div></details>'
     )
 
     missing_txt = ", ".join(e(m) for m in missing) or "none"
@@ -764,11 +764,13 @@ code {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 
 .delta-bad {{ color: var(--bad); border-color: color-mix(in srgb, var(--bad) 45%, var(--border));
               background: color-mix(in srgb, var(--bad) 14%, transparent); }}
 section {{ margin: 14px 0; }}
-.done {{ border: 1px solid var(--border); border-left: 4px solid var(--accent); border-radius: 6px;
-        padding: 10px 12px; background: var(--surface); }}
-.done.warn {{ border-left-color: var(--warn); }}
-.done p {{ margin: 4px 0 0; }}
-.done-list {{ margin: 6px 0 4px; padding-left: 18px; font-size: 14px; }}
+.done-details {{ margin: 20px 0 0; border: 1px solid var(--border); border-radius: 6px;
+                padding: 8px 12px; background: var(--surface); font-size: 13px; }}
+.done-details.warn {{ border-left: 4px solid var(--warn); }}
+.done-details summary {{ font-weight: 600; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }}
+.done-body {{ margin-top: 8px; }}
+.done-body p {{ margin: 4px 0 0; }}
+.done-list {{ margin: 6px 0 4px; padding-left: 18px; font-size: 13px; }}
 .done-list li {{ margin: 3px 0; }}
 .tiles {{ display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }}
 .tile {{ display: block; color: inherit; text-decoration: none; border: 1px solid var(--border);
@@ -828,7 +830,6 @@ generated {e(generated_short)} · checks every 15 min · zero point:
 <button type="button" class="live-btn" id="live-toggle" aria-pressed="true" title="Poll meta.json every 60s while tab is visible">live: on</button></p>
 </header>
 <div class="since-bar" id="since-bar" hidden><span id="since-text"></span><button type="button" class="live-btn mark-btn" id="mark-read">Mark read</button></div>
-{done_block}
 <section class="tiles">
 {tile_html}
 </section>
@@ -859,6 +860,7 @@ generated {e(generated_short)} · checks every 15 min · zero point:
 <p class="muted">Last {len(feed)} commits on {e(BRANCH)}:</p>
 <ul class="feed">{commit_html}</ul>
 </section>
+{done_block}
 <footer>Every computed number comes from guard-enforced repo files in <a href="https://github.com/{REPO_SLUG}/tree/{BRANCH_NAME}">{e(REPO_SLUG)}</a>:
 <code>scripts/c_subsystem_baseline.json</code> (C/C++ budget &amp; hotspots), <code>scripts/check_crate_layers.py</code> (crate plan),
 <code>crates/</code> (Rust lines), <code>peanuts-docs/development/core/ledger/</code> (knowledge ledger),

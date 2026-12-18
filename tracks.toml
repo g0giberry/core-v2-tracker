@@ -45,6 +45,7 @@ status = "in progress"
 updated = "2026-12-18"
 gaps = [
   "Full direct-mode rebuild in core-v2",
+  "0.1.6 goal: Scarlet building from its NSP in minutes",
 ]
 verified = [
   "Shared pnk-* crates parse .pnk v1, verify signatures, and compile profile.bin in <10 ms",
@@ -84,6 +85,9 @@ gaps = [
   "Add rt-vk-backend and rt-nvn crates",
   "PR #45 capture synchronization",
   "Retire remaining C graphics monoliths (vka_tex.c, vka_draw.c, vka_pso.c, hle_nvn.c, vka_exec.c, vka_mem.c)",
+  "0.1.6 goal: frame corpus passing on Mali and Adreno for every runtime part",
+  "0.1.6 goal: no black objects on Mali's system driver in tested games",
+  "0.1.6 goal: MvDK at full speed on an 8 GB Mali handheld",
 ]
 unknowns = [
   "L2+ rendergraph planner CPU overhead (+2.40 ms/frame on SMO) amortization strategy still open",
