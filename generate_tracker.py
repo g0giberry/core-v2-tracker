@@ -499,7 +499,7 @@ def render(repo: Path, tracks: dict, out: Path, prs_path: Path | None = None) ->
             f'<div class="track"><div class="trackhead"><strong>{e(tid)} · '
             f'{e(str(t.get("title", "")))}</strong><span class="chip">{e(status)}</span>'
             f'{domain_chip}<span class="muted">updated {e(str(t.get("updated", "?")))}</span></div>'
-            f'{guard_html}{gaps_html}{unk_html}{details_html}{note_fallback}</div>'
+            f'<div class="track-body">{guard_html}{gaps_html}{unk_html}{details_html}{note_fallback}</div></div>'
         )
 
     done_cfg = tracks.get("done", {})
@@ -654,8 +654,9 @@ section {{ margin: 14px 0; }}
 .tiles {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; }}
 .tile {{ border: 1px solid var(--border); border-radius: 6px; padding: 10px 12px; background: var(--surface); }}
 .big {{ font-size: 22px; font-weight: 650; font-variant-numeric: tabular-nums; }}
-.track {{ margin: 12px 0; }}
+.track {{ margin: 16px 0; }}
 .trackhead {{ display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 4px; }}
+.track-body {{ margin: 4px 0 0 6px; padding-left: 12px; border-left: 2px solid var(--border); }}
 .chip {{ border: 1px solid var(--border); border-radius: 999px; padding: 1px 9px; font-size: 12px; white-space: nowrap; }}
 .warn-chip {{ border-color: var(--warn); color: var(--warn); }}
 .bar {{ height: 10px; background: var(--border); border-radius: 6px; overflow: hidden; }}
@@ -684,6 +685,7 @@ footer {{ margin-top: 26px; padding-top: 10px; border-top: 1px solid var(--borde
   .tiles {{ grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }}
   .tile {{ padding: 8px 10px; }}
   .big {{ font-size: 20px; }}
+  .track-body {{ margin-left: 3px; padding-left: 10px; }}
 }}
 </style>
 </head>
@@ -704,17 +706,17 @@ generated {e(generated_short)} · checks every 15 min · zero point:
 <section>
 <h2>Computed from repo guards <span class="chip">machine</span></h2>
 <div class="track"><div class="trackhead"><strong>Core C runtime burn-down</strong><span class="muted">{core_rt:,} lines{e(rt_delta_note)}</span></div>
-<p class="muted"><code>engine/gfx</code> ({c_cats['gfx']:,}) + <code>engine/host</code> ({c_cats['host']:,}). Other C/C++: {c_cats['other']:,} companion/import/mods · {c_cats['tests']:,} tests · {c_cats['spv']:,} embedded SPV = {c_total:,} total (+{plat_total} platform lines{e(c_delta_note)}). Rust: {r_loc:,} lines across {r_crates} crates ({r_groups['runtime']:,} runtime/base · {r_groups['build']:,} build · {r_groups['tool']:,} tool/test).</p>
-<details><summary>Top {len(hotspots)} remaining C runtime hotspots</summary><ul>{hotspot_html}</ul></details></div>
+<div class="track-body"><p class="muted"><code>engine/gfx</code> ({c_cats['gfx']:,}) + <code>engine/host</code> ({c_cats['host']:,}). Other C/C++: {c_cats['other']:,} companion/import/mods · {c_cats['tests']:,} tests · {c_cats['spv']:,} embedded SPV = {c_total:,} total (+{plat_total} platform lines{e(c_delta_note)}). Rust: {r_loc:,} lines across {r_crates} crates ({r_groups['runtime']:,} runtime/base · {r_groups['build']:,} build · {r_groups['tool']:,} tool/test).</p>
+<details><summary>Top {len(hotspots)} remaining C runtime hotspots</summary><ul>{hotspot_html}</ul></details></div></div>
 <div class="track"><div class="trackhead"><strong>Knowledge ledger (C driver fixes &amp; notes)</strong><span class="muted">{kl_resolved:,} / {kl_total:,} · {kl_pct}%</span></div>
-{bar(kl_pct)}<p class="muted">{kl_counts['test']} test · {kl_counts['corpus']} corpus · {kl_counts['quirk']} quirk · {kl_counts['obsolete']} obsolete · {kl_counts['open']:,} open across {kl_files} files in <code>peanuts-docs/development/core/ledger/</code>.</p></div>
+<div class="track-body">{bar(kl_pct)}<p class="muted">{kl_counts['test']} test · {kl_counts['corpus']} corpus · {kl_counts['quirk']} quirk · {kl_counts['obsolete']} obsolete · {kl_counts['open']:,} open across {kl_files} files in <code>peanuts-docs/development/core/ledger/</code>.</p></div></div>
 <div class="track"><div class="trackhead"><strong>Crate scaffolding (<code>LAYERS</code>)</strong><span class="muted">{present_named} / {named} · {covered}%</span></div>
-{bar(covered)}<p class="muted">Workspace crate presence in <code>scripts/check_crate_layers.py</code> (not C retirement). Missing: {missing_txt}.{extra_txt}</p></div>
+<div class="track-body">{bar(covered)}<p class="muted">Workspace crate presence in <code>scripts/check_crate_layers.py</code> (not C retirement). Missing: {missing_txt}.{extra_txt}</p></div></div>
 <div class="track"><div class="trackhead"><strong>Function ledger (removed C)</strong>{fn_chip}<span class="muted">{fn_accounted} accounted ({moved} moved · {gone} gone) · {open_} open · {fn_files} files</span></div>
-<p class="muted">Every removed C function or driver/switch branch must be recorded in <code>peanuts-docs/development/core/functions/</code>; CI requires 0 open.</p>
-<details><summary>{len(ceiling_exceptions)} baseline ceiling exceptions + {len(platform_only)} platform-guard-only entries</summary><ul>{exc_html}</ul></details></div>
+<div class="track-body"><p class="muted">Every removed C function or driver/switch branch must be recorded in <code>peanuts-docs/development/core/functions/</code>; CI requires 0 open.</p>
+<details><summary>{len(ceiling_exceptions)} baseline ceiling exceptions + {len(platform_only)} platform-guard-only entries</summary><ul>{exc_html}</ul></details></div></div>
 <div class="track"><div class="trackhead"><strong>Guard debt &amp; allowlists</strong><span class="muted">driver branches outside HAL: {debt['driver_branches']} · hotpath env: {len(debt['hotpath_env'])} · rustfmt pending: {len(debt['fmt_pending'])} · known failing tests: {len(debt['known_failures'])}</span></div>
-<details><summary>View allowlists &amp; known failing tool tests</summary><ul>{debt_html}</ul></details></div>
+<div class="track-body"><details><summary>View allowlists &amp; known failing tool tests</summary><ul>{debt_html}</ul></details></div></div>
 </section>
 <section>
 <h2>Tracks <span class="chip">manual</span></h2>
