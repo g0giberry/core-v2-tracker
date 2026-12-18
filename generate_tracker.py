@@ -688,9 +688,9 @@ def render(repo: Path, tracks: dict, out: Path, prs_path: Path | None = None) ->
 <title>core-v2 migration tracker</title>
 <style>
 :root {{ color-scheme: light dark; --fg: #1a1d21; --muted: #5c636e; --bg: #ffffff; --surface: #f5f6f8;
-        --border: #d8dce2; --accent: #3b6fd4; --warn: #a35a00; --ok: #1f8b4c; }}
+        --border: #d8dce2; --accent: #3b6fd4; --warn: #a35a00; --ok: #1f8b4c; --bad: #c9372c; }}
 @media (prefers-color-scheme: dark) {{ :root {{ --fg: #e6e8ea; --muted: #9aa1ab; --bg: #14161a;
-        --surface: #1d2025; --border: #33383f; --accent: #6f9bee; --warn: #e0a458; --ok: #4cc37d; }} }}
+        --surface: #1d2025; --border: #33383f; --accent: #6f9bee; --warn: #e0a458; --ok: #4cc37d; --bad: #f06c64; }} }}
 * {{ box-sizing: border-box; }}
 body {{ margin: 0 auto; padding: 20px 16px 40px; max-width: 900px; background: var(--bg); color: var(--fg);
        font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }}
@@ -712,6 +712,13 @@ code {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 
               border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border));
               border-left: 4px solid var(--accent); border-radius: 6px; background: var(--surface); font-size: 13px; }}
 .since-bar[hidden] {{ display: none; }}
+#since-text {{ display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }}
+.delta {{ display: inline-block; font-size: 12px; font-weight: 550; font-variant-numeric: tabular-nums;
+          padding: 1px 8px; border-radius: 999px; border: 1px solid var(--border); }}
+.delta-good {{ color: var(--ok); border-color: color-mix(in srgb, var(--ok) 45%, var(--border));
+               background: color-mix(in srgb, var(--ok) 14%, transparent); }}
+.delta-bad {{ color: var(--bad); border-color: color-mix(in srgb, var(--bad) 45%, var(--border));
+              background: color-mix(in srgb, var(--bad) 14%, transparent); }}
 section {{ margin: 14px 0; }}
 .done {{ border: 1px solid var(--border); border-left: 4px solid var(--accent); border-radius: 6px;
         padding: 10px 12px; background: var(--surface); }}
@@ -764,7 +771,7 @@ footer {{ margin-top: 26px; padding-top: 10px; border-top: 1px solid var(--borde
 }}
 </style>
 </head>
-<body data-rev="{e(full_rev)}" data-generated="{e(generated_iso)}" data-prs-hash="{e(prs_hash)}" data-core-rt="{core_rt}" data-kl-resolved="{kl_resolved}" data-known-failures="{len(debt['known_failures'])}">
+<body data-rev="{e(full_rev)}" data-generated="{e(generated_iso)}" data-prs-hash="{e(prs_hash)}" data-core-rt="{core_rt}" data-kl-resolved="{kl_resolved}" data-known-failures="{len(debt['known_failures'])}" data-exceptions="{len(ceiling_exceptions)}" data-certified="{len(cert_phys)}">
 <header>
 <h1>core-v2 migration tracker</h1>
 <p class="stamp"><a href="https://github.com/{REPO_SLUG}/tree/{BRANCH_NAME}">{e(BRANCH)}</a> @
@@ -855,6 +862,8 @@ Regenerate: <code>python3 generate_tracker.py --repo &lt;core-v2 checkout&gt; --
       coreRt: Number(ds.coreRt || 0),
       klResolved: Number(ds.klResolved || 0),
       kf: Number(ds.knownFailures || 0),
+      exc: Number(ds.exceptions || 0),
+      cert: Number(ds.certified || 0),
     }};
   }}
 
@@ -889,20 +898,34 @@ Regenerate: <code>python3 generate_tracker.py --repo &lt;core-v2 checkout&gt; --
         }}
       }});
       const cur = snapshotNow();
-      const parts = [];
+      const badges = [];
+      function addBadge(text, dir) {{
+        const sp = document.createElement("span");
+        sp.className = "delta" + (dir === "good" ? " delta-good" : dir === "bad" ? " delta-bad" : "");
+        sp.textContent = text;
+        badges.push(sp);
+      }}
       if (newCommits > 0) {{
         const plus = newCommits === commitEls.length && commitEls.length > 0 ? "+" : "";
-        parts.push(newCommits + plus + " new commit" + (newCommits === 1 && !plus ? "" : "s"));
+        addBadge(newCommits + plus + " new commit" + (newCommits === 1 && !plus ? "" : "s"), "");
       }}
-      if (newPrs > 0) parts.push(newPrs + " updated PR" + (newPrs === 1 ? "" : "s"));
-      const dRt = cur.coreRt - Number(prev.coreRt || cur.coreRt);
-      if (dRt !== 0) parts.push("Core C " + (dRt > 0 ? "+" : "") + dRt.toLocaleString() + " lines");
-      const dKl = cur.klResolved - Number(prev.klResolved || cur.klResolved);
-      if (dKl !== 0) parts.push("Ledger " + (dKl > 0 ? "+" : "") + dKl);
-      const dKf = cur.kf - Number(prev.kf || cur.kf);
-      if (dKf !== 0) parts.push("Tests " + (dKf > 0 ? "+" : "") + dKf);
-      if (parts.length > 0) {{
-        sinceText.textContent = "Since last visit (" + fmtAgo(prev.at || Date.now()) + "): " + parts.join(" · ");
+      if (newPrs > 0) addBadge(newPrs + " updated PR" + (newPrs === 1 ? "" : "s"), "");
+      function addDelta(key, label, unit, lowerIsGood) {{
+        if (typeof prev[key] !== "number") return;
+        const d = cur[key] - prev[key];
+        if (d === 0) return;
+        const good = lowerIsGood ? d < 0 : d > 0;
+        addBadge(label + " " + (d > 0 ? "+" : "") + d.toLocaleString() + (unit || ""), good ? "good" : "bad");
+      }}
+      addDelta("coreRt", "Core C", " lines", true);
+      addDelta("klResolved", "Ledger", "", false);
+      addDelta("kf", "Tests", "", true);
+      addDelta("exc", "Exceptions", "", true);
+      addDelta("cert", "Certified", "", false);
+      if (badges.length > 0) {{
+        sinceText.textContent = "";
+        sinceText.appendChild(document.createTextNode("Since last visit (" + fmtAgo(prev.at || Date.now()) + "):"));
+        badges.forEach((b) => sinceText.appendChild(b));
         sinceBar.hidden = false;
       }}
     }}
