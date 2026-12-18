@@ -714,7 +714,7 @@ def render(repo: Path, tracks: dict, out: Path, prs_path: Path | None = None) ->
 
     done_cls = "done-details warn" if placeholder else "done-details"
     done_block = (
-        f'<details class="{done_cls}"><summary>Done definition for 0.1.6 {done_chip}</summary>'
+        f'<details class="{done_cls}"><summary>Done definition (core-v2 release) {done_chip}</summary>'
         f'<div class="done-body"><p>{e(done_text)}</p>{done_list_html}{note_html}</div></details>'
     )
 
