@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Unit tests for generate_tracker.py."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+import generate_tracker as gt
+
+
+def init_git_repo(repo: Path) -> None:
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+
+
+class TrackerTests(unittest.TestCase):
+    def test_c_budget_separates_ceiling_exceptions_and_platform_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "scripts").mkdir()
+            (repo / "scripts" / "c_subsystem_baseline.json").write_text(
+                json.dumps(
+                    {
+                        "files": {
+                            "engine/a.c": 100,
+                            "engine/b.c": {"ceiling": 200, "exception": "in-flight"},
+                            "engine/c.c": {
+                                "ceiling": 300,
+                                "platform_lines": 12,
+                                "platform_exception": "x86_64 desktop replay",
+                            },
+                            "engine/d.c": {
+                                "ceiling": 400,
+                                "exception": "shadow hook",
+                                "platform_lines": 6,
+                                "platform_exception": "counter",
+                            },
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            total, count, plat, ceil_exc, plat_only = gt.c_budget(repo)
+            self.assertEqual(total, 1000)
+            self.assertEqual(count, 4)
+            self.assertEqual(plat, 18)
+            self.assertEqual([x[0] for x in ceil_exc], ["engine/b.c", "engine/d.c"])
+            self.assertEqual([x[0] for x in plat_only], ["engine/c.c"])
+
+    def test_crate_coverage_supports_assign_and_annassign(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "scripts").mkdir()
+            (repo / "crates" / "rt-config").mkdir(parents=True)
+            (repo / "crates" / "rt-config" / "Cargo.toml").write_text("[package]\nname='rt-config'\n", encoding="utf-8")
+
+            (repo / "scripts" / "check_crate_layers.py").write_text(
+                'LAYERS: dict[str, str] = {"rt-config": "base", "rt-nvn": "backend"}\n',
+                encoding="utf-8",
+            )
+            layers, present, missing, extra = gt.crate_coverage(repo)
+            self.assertEqual(layers, {"rt-config": "base", "rt-nvn": "backend"})
+            self.assertEqual(present, {"rt-config"})
+            self.assertEqual(missing, ["rt-nvn"])
+            self.assertEqual(extra, [])
+
+    def test_rust_lines_ignores_target_dir_only_inside_crates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # Parent directory named "target" must NOT cause crates to be skipped
+            repo = Path(tmp) / "target" / "checkout"
+            (repo / "crates" / "rt-config" / "src").mkdir(parents=True)
+            (repo / "crates" / "rt-config" / "Cargo.toml").write_text("[package]\nname='rt-config'\n", encoding="utf-8")
+            (repo / "crates" / "rt-config" / "src" / "lib.rs").write_text("fn a() {}\nfn b() {}\n", encoding="utf-8")
+            (repo / "crates" / "rt-config" / "target").mkdir()
+            (repo / "crates" / "rt-config" / "target" / "gen.rs").write_text("fn ignored() {}\n", encoding="utf-8")
+
+            total, count, groups = gt.rust_lines(repo, {"rt-config": "base"})
+            self.assertEqual(total, 2)
+            self.assertEqual(count, 1)
+            self.assertEqual(groups, {"runtime": 2, "build": 0, "tool": 0})
+
+    def test_function_ledger_recurses_nested_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            nested = repo / "peanuts-docs" / "development" / "core" / "functions" / "engine" / "gfx"
+            nested.mkdir(parents=True)
+            (nested / "vka_mem.c.tsv").write_text(
+                "kind\tname\tfunction\tcommit\tfate\twhere\ttest\twhy\n"
+                "function\tfoo\t\tabc1234\tmoved\tcrates/rt-memory/src/lib.rs::foo\t\t\n"
+                "function\tbar\t\tabc1234\tgone\t\t\tdead\n"
+                "branch\tif (x)\tfn\tabc1234\topen\t\t\t\n"
+                "branch\tif (y)\tfn\tabc1234\t\t\t\t\n",
+                encoding="utf-8",
+            )
+            moved, gone, open_, files = gt.function_ledger(repo)
+            self.assertEqual((moved, gone, open_, files), (1, 1, 2, 1))
+
+    def test_knowledge_ledger_counts_dispositions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            ld = repo / "peanuts-docs" / "development" / "core" / "ledger"
+            ld.mkdir(parents=True)
+            (ld / "vka_tex.c.tsv").write_text(
+                "line\tref\tnote\tdisposition\tproof\tphase\tfunction\n"
+                "10\tPEANUTS\tnote1\ttest\tp1\t\t\n"
+                "11\tPEANUTS\tnote2\tcorpus\tp2\t\t\n"
+                "12\tPEANUTS\tnote3\tquirk\tp3\t\t\n"
+                "13\tPEANUTS\tnote4\tobsolete\t\t\t\n"
+                "14\tPEANUTS\tnote5\topen\t\t\t\n",
+                encoding="utf-8",
+            )
+            counts, files = gt.knowledge_ledger(repo)
+            self.assertEqual(files, 1)
+            self.assertEqual(counts, {"test": 1, "corpus": 1, "quirk": 1, "obsolete": 1, "open": 1})
+
+    def test_render_zero_point_escaping_and_done_note(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            out = Path(tmp) / "out" / "index.html"
+            (repo / "scripts").mkdir(parents=True)
+            (repo / "crates" / "rt-config" / "src").mkdir(parents=True)
+            (repo / "crates" / "rt-config" / "Cargo.toml").write_text("[package]\nname='rt-config'\n", encoding="utf-8")
+            (repo / "crates" / "rt-config" / "src" / "lib.rs").write_text("pub fn x() {}\n", encoding="utf-8")
+            (repo / "scripts" / "check_crate_layers.py").write_text('LAYERS = {"rt-config": "base"}\n', encoding="utf-8")
+            (repo / "scripts" / "c_subsystem_baseline.json").write_text(
+                json.dumps({"files": {"engine/a.c": 120, "engine/b.c": {"ceiling": 80, "platform_lines": 5, "platform_exception": "x86_64 <guard>"}}}),
+                encoding="utf-8",
+            )
+            init_git_repo(repo)
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "zero <point>"], check=True)
+            subprocess.run(["git", "-C", str(repo), "tag", gt.ZERO_POINT], check=True)
+
+            (repo / "scripts" / "c_subsystem_baseline.json").write_text(
+                json.dumps({"files": {"engine/a.c": 100, "engine/b.c": {"ceiling": 80, "platform_lines": 5, "platform_exception": "x86_64 <guard>"}}}),
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "shrink <c>"], check=True)
+
+            tracks = {
+                "done": {"text": "C retired.", "note": "Custom done note."},
+                "track": [{"id": "A", "title": "Thermal", "status": " Landed ", "updated": "2026-12-18", "note": "ok"}],
+                "highlight": [{"updated": "2026-12-18", "text": "Highlight <1>"}],
+                "open_work": [{"text": "Open <item>"}],
+            }
+            gt.render(repo, tracks, out)
+            html_out = out.read_text(encoding="utf-8")
+            self.assertIn('<section class="done">', html_out)
+            self.assertNotIn('class="done "', html_out)
+            self.assertIn("Custom done note.", html_out)
+            self.assertIn("-20 lines, +0 files vs zero point", html_out)
+            self.assertIn("x86_64 &lt;guard&gt;", html_out)
+            self.assertIn("shrink &lt;c&gt;", html_out)
+            self.assertIn("Highlight &lt;1&gt;", html_out)
+            self.assertIn("Open &lt;item&gt;", html_out)
+            self.assertIn("width:100%", html_out)
+
+
+if __name__ == "__main__":
+    unittest.main()

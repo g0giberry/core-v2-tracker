@@ -1,6 +1,6 @@
 # core-v2 migration tracker
 
-A generated progress page for the Peanuts Native core-v2 migration (davdxpx/peanuts-native,
+A generated progress page for the Peanuts Native core-v2 migration (`davdxpx/peanuts-native`,
 branch `core-v2`). It exists because the branch moves too fast (tens of commits a day in
 waves) for anything hand-maintained to stay true.
 
@@ -10,14 +10,15 @@ Everything except one file is **computed from guard-enforced repo state** on eve
 
 | Section | Source | Why it cannot drift |
 |---|---|---|
-| C line budget, in-flight migrations | `scripts/c_subsystem_baseline.json` | the density ratchet guards it; entries with an `exception` note are the named migrations |
+| C/C++ line budget, exceptions, platform guards | `scripts/c_subsystem_baseline.json` | the density ratchet guards it; `exception` marks ceiling exceptions and `platform_lines` marks x86_64/desktop replay guards |
 | Crate coverage | `LAYERS` in `scripts/check_crate_layers.py` | a new crate cannot land without declaring its layer |
-| Rust lines / share | `crates/**/*.rs` | measured, not declared |
-| C retirement | `peanuts-docs/development/core/functions/*.tsv` | every C removal must write a ledger row; CI enforces it |
+| Rust lines / share | `crates/**/*.rs` | measured directly and split into runtime/base, build, and tool/test groups |
+| Knowledge ledger | `peanuts-docs/development/core/ledger/**/*.tsv` | tracks C driver fixes and notes (`test`, `corpus`, `quirk`, `obsolete` vs `open`) |
+| Function ledger | `peanuts-docs/development/core/functions/**/*.tsv` | every C function or driver/switch branch removal must record where it went (`moved` / `gone`; CI requires 0 `open`) |
 | Commit feed | `git log` of the checked-out rev | the branch is the changelog (PR state is not: davdxpx cherry-picks) |
 
 `tracks.toml` is the **only manual file**: the done definition, track A–F lines, open work,
-highlights. It carries update dates on the page. The done definition is a PLACEHOLDER until
+highlights. It carries update dates on the page. The done definition is a `PLACEHOLDER` until
 the maintainer states what "finished" means.
 
 ## Run locally (read-only against a checkout)
@@ -27,25 +28,28 @@ python3 generate_tracker.py --repo /path/to/PeanutsNative-core-v2 --out site/ind
 ```
 
 The generator never writes to the checkout — it reads the baseline, the layer table, the
-ledger, the crate tree and `git log`, and writes only the `--out` file.
+ledgers, the crate tree, and `git log`, and writes only the `--out` file.
 
-## CI (draft)
+## CI & auto-publishing
 
-`.github/workflows/publish-tracker.yml` runs hourly on the default branch: one
-`git ls-remote` compares the `core-v2` tip with the last published rev (`.last-rev`); only
-when the tip moved does it shallow-fetch the branch, regenerate, and deploy to GitHub Pages.
-Effective freshness = the poll interval; the page always stamps the rev and time it was
-generated at.
+`.github/workflows/publish-tracker.yml` runs on the `main` branch:
 
-## Intended home
+- **Hourly (`cron: "7 * * * *"`)**: one `git ls-remote` checks `refs/heads/core-v2` against
+  `.last-rev`; only when the tip moved does it shallow-fetch `core-v2` (and the
+  `pre-c-removal-2026-12-17` zero-point tag), run unit tests, regenerate `site/index.html`,
+  deploy to GitHub Pages, and commit `.last-rev`.
+- **On push to `main`** (when `generate_tracker.py`, `tracks.toml`, `test_generate_tracker.py`,
+  or the workflow itself changes) or **`workflow_dispatch`**: always rebuilds and deploys
+  even if `core-v2` has not moved.
 
-A small standalone repo (e.g. `g0giberry/core-v2-tracker`) with Pages enabled — scheduled
-workflows only run on a repo's default branch, and keeping this out of the peanuts fork
-keeps it away from davdxpx entirely. Nothing here touches davdxpx or igawa6: the workflow
-fetches read-only over HTTPS.
+Nothing here touches `davdxpx` or `igawa6`: the workflow fetches read-only over HTTPS.
 
-## Before publishing
+## Live page
 
-- Replace the PLACEHOLDER done definition with the maintainer's wording.
-- Ask whether a GitHub Projects board is also wanted (different tool: tasks, not migration state).
-- Post nothing anywhere without the owner's explicit go-ahead.
+Published at <https://g0giberry.github.io/core-v2-tracker/>.
+
+## Open items before sharing
+
+- Replace the `PLACEHOLDER` done definition in `tracks.toml` with the maintainer's wording.
+- Confirm whether a GitHub Projects board is also wanted (different tool: tasks, not migration state).
+- Post nothing in Discord without the owner's explicit go-ahead.

@@ -1,12 +1,20 @@
 # Publishes the tracker page to GitHub Pages from this repo's default branch
 # (GitHub only runs schedule workflows there). Hourly: one ls-remote check; the page
-# regenerates only when the davdxpx/core-v2 tip actually moved, so the cost of the
-# schedule is one git call. Nothing is pushed to davdxpx or upstream - this repo is
-# read-only against them.
+# regenerates only when the davdxpx/core-v2 tip actually moved, or when tracker files
+# are pushed to main / manually dispatched. Nothing is pushed to davdxpx or upstream -
+# this repo is read-only against them.
 name: publish-tracker
 on:
   schedule:
     - cron: "7 * * * *" # hourly, off the top
+  push:
+    branches:
+      - main
+    paths:
+      - generate_tracker.py
+      - tracks.toml
+      - test_generate_tracker.py
+      - .github/workflows/publish-tracker.yml
   workflow_dispatch: {}
 permissions:
   contents: write # to commit the .last-rev stamp back
@@ -14,7 +22,7 @@ permissions:
   id-token: write
 concurrency:
   group: pages
-  cancel-in-progress: true
+  cancel-in-progress: false
 jobs:
   publish:
     runs-on: ubuntu-latest
@@ -27,13 +35,22 @@ jobs:
       - name: compare the branch tip with the last published rev
         id: tip
         run: |
-          TIP=$(git ls-remote https://github.com/davdxpx/peanuts-native.git core-v2 | cut -f1)
+          set -euo pipefail
+          TIP=$(git ls-remote https://github.com/davdxpx/peanuts-native.git refs/heads/core-v2 | awk '{print $1}')
+          if [ -z "$TIP" ]; then
+            echo "error: failed to resolve refs/heads/core-v2" >&2
+            exit 1
+          fi
           echo "tip=$TIP" >> "$GITHUB_OUTPUT"
-          if [ -f .last-rev ] && [ "$(cat .last-rev)" = "$TIP" ]; then
+          if [ "${{ github.event_name }}" = "schedule" ] && [ -f .last-rev ] && [ "$(cat .last-rev)" = "$TIP" ]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: run tracker tests
+        if: steps.tip.outputs.skip != 'true'
+        run: python3 -m unittest discover -s . -v
 
       - name: shallow-fetch core-v2
         if: steps.tip.outputs.skip != 'true'
@@ -42,6 +59,7 @@ jobs:
           git -C core remote add origin https://github.com/davdxpx/peanuts-native.git
           git -C core fetch -q --depth=50 origin core-v2
           git -C core checkout -q FETCH_HEAD
+          git -C core fetch -q --depth=1 origin refs/tags/pre-c-removal-2026-12-17:refs/tags/pre-c-removal-2026-12-17 || true
 
       - name: generate the page
         if: steps.tip.outputs.skip != 'true'
@@ -59,10 +77,14 @@ jobs:
       - name: record the published rev
         if: steps.tip.outputs.skip != 'true'
         run: |
+          set -euo pipefail
           TIP="${{ steps.tip.outputs.tip }}"
+          if [ -f .last-rev ] && [ "$(cat .last-rev)" = "$TIP" ]; then
+            exit 0
+          fi
           echo "$TIP" > .last-rev
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add .last-rev
-          git commit -m "tracker: published for ${TIP:0:10}" || exit 0
+          git commit -m "tracker: published for ${TIP:0:10}"
           git push
