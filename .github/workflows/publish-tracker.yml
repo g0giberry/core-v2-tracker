@@ -1,12 +1,12 @@
 # Publishes the tracker page to GitHub Pages from this repo's default branch
-# (GitHub only runs schedule workflows there). Hourly: one ls-remote check; the page
-# regenerates only when the davdxpx/core-v2 tip actually moved, or when tracker files
-# are pushed to main / manually dispatched. Nothing is pushed to davdxpx or upstream -
-# this repo is read-only against them.
+# (GitHub only runs schedule workflows there). Every 15 minutes: checks davdxpx/core-v2
+# tip and open PRs; regenerates only when something actually changed, or when tracker
+# files are pushed to main / manually dispatched. Nothing is pushed to davdxpx or
+# upstream - this repo is read-only against them.
 name: publish-tracker
 on:
   schedule:
-    - cron: "7 * * * *" # hourly, off the top
+    - cron: "3,18,33,48 * * * *" # every 15 minutes, offset from :00
   push:
     branches:
       - main
@@ -32,7 +32,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: compare the branch tip with the last published rev
+      - name: check core-v2 tip and open PRs
         id: tip
         run: |
           set -euo pipefail
@@ -41,8 +41,28 @@ jobs:
             echo "error: failed to resolve refs/heads/core-v2" >&2
             exit 1
           fi
+
+          PRS_HASH=""
+          if curl -fsSL \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            "https://api.github.com/repos/davdxpx/peanuts-native/pulls?state=open&sort=updated&direction=desc&per_page=30" \
+            -o /tmp/prs.json; then
+            PRS_HASH=$(python3 -c '
+          import hashlib, json
+          raw = json.load(open("/tmp/prs.json"))
+          items = sorted([[p["number"], p["updated_at"], p["title"], bool(p.get("draft"))] for p in raw], key=lambda x: x[0])
+          print(hashlib.sha256(json.dumps(items, separators=(",", ":")).encode()).hexdigest()[:12])
+          ')
+          else
+            rm -f /tmp/prs.json
+            echo "warning: failed to fetch open PRs; continuing without PR feed" >&2
+          fi
+
+          STATE="${TIP}${PRS_HASH:+ ${PRS_HASH}}"
           echo "tip=$TIP" >> "$GITHUB_OUTPUT"
-          if [ "${{ github.event_name }}" = "schedule" ] && [ -f .last-rev ] && [ "$(cat .last-rev)" = "$TIP" ]; then
+          echo "state=$STATE" >> "$GITHUB_OUTPUT"
+          if [ "${{ github.event_name }}" = "schedule" ] && [ -f .last-rev ] && [ "$(cat .last-rev)" = "$STATE" ]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
@@ -63,7 +83,12 @@ jobs:
 
       - name: generate the page
         if: steps.tip.outputs.skip != 'true'
-        run: python3 generate_tracker.py --repo core --out site/index.html
+        run: |
+          if [ -f /tmp/prs.json ]; then
+            python3 generate_tracker.py --repo core --prs /tmp/prs.json --out site/index.html
+          else
+            python3 generate_tracker.py --repo core --out site/index.html
+          fi
 
       - uses: actions/upload-pages-artifact@v3
         if: steps.tip.outputs.skip != 'true'
@@ -79,12 +104,14 @@ jobs:
         run: |
           set -euo pipefail
           TIP="${{ steps.tip.outputs.tip }}"
-          if [ -f .last-rev ] && [ "$(cat .last-rev)" = "$TIP" ]; then
+          STATE="${{ steps.tip.outputs.state }}"
+          if [ -f .last-rev ] && [ "$(cat .last-rev)" = "$STATE" ]; then
             exit 0
           fi
-          echo "$TIP" > .last-rev
+          echo "$STATE" > .last-rev
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add .last-rev
           git commit -m "tracker: published for ${TIP:0:10}"
+          git pull --rebase origin main
           git push

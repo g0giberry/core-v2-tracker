@@ -149,7 +149,35 @@ class TrackerTests(unittest.TestCase):
                 "highlight": [{"updated": "2026-12-18", "text": "Highlight <1>"}],
                 "open_work": [{"text": "Open <item>"}],
             }
-            gt.render(repo, tracks, out)
+            prs_file = Path(tmp) / "prs.json"
+            prs_file.write_text(
+                json.dumps(
+                    [
+                        {
+                            "number": 45,
+                            "title": "PR <older>",
+                            "html_url": "https://github.com/davdxpx/peanuts-native/pull/45",
+                            "user": {"login": "g0giberry"},
+                            "base": {"ref": "core-v2"},
+                            "draft": False,
+                            "created_at": "2026-12-17T15:38:55Z",
+                            "updated_at": "2026-12-17T22:50:10Z",
+                        },
+                        {
+                            "number": 54,
+                            "title": "PR <newer>",
+                            "html_url": "https://github.com/davdxpx/peanuts-native/pull/54",
+                            "user": {"login": "Shape6253"},
+                            "base": {"ref": "dev"},
+                            "draft": True,
+                            "created_at": "2026-12-18T13:37:56Z",
+                            "updated_at": "2026-12-18T13:37:56Z",
+                        },
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            gt.render(repo, tracks, out, prs_path=prs_file)
             html_out = out.read_text(encoding="utf-8")
             self.assertIn('<section class="done">', html_out)
             self.assertNotIn('class="done "', html_out)
@@ -160,6 +188,19 @@ class TrackerTests(unittest.TestCase):
             self.assertIn("Highlight &lt;1&gt;", html_out)
             self.assertIn("Open &lt;item&gt;", html_out)
             self.assertIn("width:100%", html_out)
+            self.assertIn('class="feed-item"', html_out)
+            self.assertIn('<time class="ts"', html_out)
+            self.assertIn('id="live-toggle"', html_out)
+            self.assertIn("PR &lt;newer&gt;", html_out)
+            self.assertIn('<span class="chip">draft</span>', html_out)
+            self.assertIn('<span class="chip">base: dev</span>', html_out)
+            self.assertLess(html_out.index("#54"), html_out.index("#45"))
+
+            meta = json.loads(out.with_name("meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(meta["rev"]), 40)
+            self.assertEqual(len(meta["prs_hash"]), 12)
+            self.assertIn(f'data-generated="{meta["generated"]}"', html_out)
+            self.assertIn(f'data-prs-hash="{meta["prs_hash"]}"', html_out)
 
 
 if __name__ == "__main__":

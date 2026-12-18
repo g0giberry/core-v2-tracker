@@ -59,9 +59,6 @@ text = "Track D (2026-12-17): co-plan active rendergraph execution with davdxpx 
 [[open_work]]
 text = "Track B (2026-12-18): full direct-mode rebuild in core-v2 (coordinate before touching packer direct mode)."
 
-[[open_work]]
-text = "PRs #52-#54 (2026-12-18): desktop judge Rust sharing, NVN block format metadata, and slow-injection timing in review (Shape6253)."
-
 [[highlight]]
 updated = "2026-12-18"
 text = "C-removal wave landed 2026-12-17/18: B1/B2/B3 planner rules on by default, sh_writes moved to rt-rendergraph, BCn C decoder & vka_holes.h dropped, rt-memory guest map lookup live, and nx-romfs in-place NSP/XCI reads."

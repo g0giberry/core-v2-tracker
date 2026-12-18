@@ -8,10 +8,11 @@ Everything on the page is computed from guard-enforced repo state (never hand-ty
   peanuts-docs/development/core/functions/     the function ledger: moved / gone / open rows (recursive)
   peanuts-docs/development/core/ledger/        the knowledge ledger: driver fixes & notes triaged vs open
   git log                                      recent commits on the checked-out rev
+  --prs <json>                                 optional open PRs JSON from GitHub's pulls API
 
 The only manual content is tracks.toml next to this script (done definition, track A-F lines,
-open work, highlights). The page stamps the rev and time it was generated at, so staleness is
-always visible. Reads the checkout only; writes only the --out file.
+open work, highlights). The page stamps the rev and time it was generated at, emits meta.json
+beside --out for live browser auto-refresh, and reads the checkout only.
 
   python3 generate_tracker.py --repo <core-v2 checkout> --out site/index.html
 """
@@ -20,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
 import html
 import json
 import subprocess
@@ -48,6 +50,16 @@ def git(repo: Path, *args: str) -> str:
         errors="replace",
         check=True,
     ).stdout
+
+
+def to_utc_iso(ts: str) -> tuple[str, str, str]:
+    """Parse an ISO-8601 timestamp and return (iso_z, short_utc, full_utc)."""
+    dt = datetime.fromisoformat(ts.strip().replace("Z", "+00:00")).astimezone(timezone.utc)
+    return (
+        dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        dt.strftime("%b %d, %H:%M UTC"),
+        dt.strftime("%Y-%m-%d %H:%M UTC"),
+    )
 
 
 def c_budget(
@@ -191,8 +203,8 @@ def knowledge_ledger(repo: Path) -> tuple[dict[str, int], int]:
 
 
 def commits(repo: Path, n: int = 12) -> list[tuple[str, str, str, str]]:
-    """Return [(full_hash, short_hash, committer_date, subject), ...]."""
-    out = git(repo, "log", f"-n{n}", "--date=short", "--format=%H\t%h\t%cd\t%s")
+    """Return [(full_hash, short_hash, committer_iso, subject), ...]."""
+    out = git(repo, "log", f"-n{n}", "--format=%H\t%h\t%cI\t%s")
     rows: list[tuple[str, str, str, str]] = []
     for line in out.splitlines():
         if not line.strip():
@@ -203,12 +215,49 @@ def commits(repo: Path, n: int = 12) -> list[tuple[str, str, str, str]]:
     return rows
 
 
+def load_prs(prs_path: Path | None) -> tuple[list[dict] | None, str]:
+    """Return (normalized_pr_list_or_None, prs_hash). None means --prs was not provided."""
+    if prs_path is None or not prs_path.is_file():
+        return None, ""
+    raw = json.loads(prs_path.read_text(encoding="utf-8"))
+    prs: list[dict] = []
+    for item in raw:
+        created_iso, created_short, created_full = to_utc_iso(str(item["created_at"]))
+        updated_iso, updated_short, updated_full = to_utc_iso(str(item["updated_at"]))
+        prs.append(
+            {
+                "number": int(item["number"]),
+                "title": str(item.get("title", "")),
+                "html_url": str(item.get("html_url", "")),
+                "author": str((item.get("user") or {}).get("login", "")),
+                "base": str((item.get("base") or {}).get("ref", "")),
+                "draft": bool(item.get("draft", False)),
+                "created_iso": created_iso,
+                "created_short": created_short,
+                "created_full": created_full,
+                "updated_iso": updated_iso,
+                "updated_short": updated_short,
+                "updated_full": updated_full,
+            }
+        )
+    prs.sort(key=lambda p: p["updated_iso"], reverse=True)
+    digest_src = json.dumps(
+        sorted(
+            [[p["number"], p["updated_iso"], p["title"], p["draft"]] for p in prs],
+            key=lambda x: x[0],
+        ),
+        separators=(",", ":"),
+    ).encode("utf-8")
+    prs_hash = hashlib.sha256(digest_src).hexdigest()[:12]
+    return prs, prs_hash
+
+
 def bar(pct: int) -> str:
     pct = max(0, min(100, pct))
     return f'<div class="bar"><span style="width:{pct}%"></span></div>'
 
 
-def render(repo: Path, tracks: dict, out: Path) -> None:
+def render(repo: Path, tracks: dict, out: Path, prs_path: Path | None = None) -> None:
     e = html.escape
     c_total, c_files, plat_total, ceiling_exceptions, platform_only = c_budget(repo)
     zp = zero_point_budget(repo)
@@ -217,11 +266,14 @@ def render(repo: Path, tracks: dict, out: Path) -> None:
     moved, gone, open_, fn_files = function_ledger(repo)
     kl_counts, kl_files = knowledge_ledger(repo)
     feed = commits(repo)
+    prs, prs_hash = load_prs(prs_path)
 
     full_rev = git(repo, "rev-parse", "HEAD").strip()
     rev = full_rev[:10]
-    rev_date = git(repo, "log", "-1", "--date=short", "--format=%cd").strip()
-    generated = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    rev_iso, rev_short, rev_full = to_utc_iso(git(repo, "log", "-1", "--format=%cI").strip())
+    now_utc = datetime.now(timezone.utc)
+    generated_iso = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    generated_short = now_utc.strftime("%Y-%m-%d %H:%M UTC")
 
     named = len(layers)
     present_named = len(set(layers) & present)
@@ -284,11 +336,46 @@ def render(repo: Path, tracks: dict, out: Path) -> None:
         exc_items.append(f"<li><code>{e(p)}</code> — {c:,} lines (+{pl} platform lines). {e(reason)}</li>")
     exc_html = "\n".join(exc_items) or "<li>none recorded</li>"
 
-    commit_html = "\n".join(
-        f'<li><a href="https://github.com/{REPO_SLUG}/commit/{e(fh)}"><code>{e(sh)}</code></a> '
-        f"({e(d)}) {e(s)}</li>"
-        for fh, sh, d, s in feed
-    ) or "<li>no commits found</li>"
+    pr_section_html = ""
+    if prs is not None:
+        if prs:
+            pr_items = []
+            for p in prs:
+                badges = []
+                if p["draft"]:
+                    badges.append('<span class="chip">draft</span>')
+                if p["base"] and p["base"] != BRANCH_NAME:
+                    badges.append(f'<span class="chip">base: {e(p["base"])}</span>')
+                badge_html = " ".join(badges)
+                pr_url = p["html_url"] or f"https://github.com/{REPO_SLUG}/pull/{p['number']}"
+                pr_items.append(
+                    f'<li class="feed-item"><div class="feed-meta">'
+                    f'<a href="{e(pr_url)}"><code>#{p["number"]}</code></a>'
+                    f'<span>{e(p["author"])}</span>'
+                    f'{badge_html}'
+                    f'<time class="ts" data-prefix="updated " datetime="{e(p["updated_iso"])}" '
+                    f'title="Opened {e(p["created_full"])} · Updated {e(p["updated_full"])}">'
+                    f'updated {e(p["updated_short"])}</time>'
+                    f'</div><div class="feed-title">{e(p["title"])}</div></li>'
+                )
+            pr_body = f'<ul class="feed">{chr(10).join(pr_items)}</ul>'
+        else:
+            pr_body = f'<p class="muted">No open PRs on {e(REPO_SLUG)}.</p>'
+        pr_section_html = (
+            f'<section><h2>Open PRs <span class="chip">machine</span></h2>'
+            f'{pr_body}</section>'
+        )
+
+    commit_items = []
+    for fh, sh, c_iso_raw, subj in feed:
+        c_iso, c_short, c_full = to_utc_iso(c_iso_raw)
+        commit_items.append(
+            f'<li class="feed-item"><div class="feed-meta">'
+            f'<a href="https://github.com/{REPO_SLUG}/commit/{e(fh)}"><code>{e(sh[:7])}</code></a>'
+            f'<time class="ts" datetime="{e(c_iso)}" title="{e(c_full)}">{e(c_short)}</time>'
+            f'</div><div class="feed-title">{e(subj)}</div></li>'
+        )
+    commit_html = "\n".join(commit_items) or '<li class="feed-item"><div class="muted">no commits found</div></li>'
 
     highlight_items = []
     for h in tracks.get("highlight", []):
@@ -321,9 +408,9 @@ def render(repo: Path, tracks: dict, out: Path) -> None:
 <title>core-v2 migration tracker</title>
 <style>
 :root {{ color-scheme: light dark; --fg: #1a1d21; --muted: #5c636e; --bg: #ffffff; --surface: #f5f6f8;
-        --border: #d8dce2; --accent: #3b6fd4; --warn: #a35a00; }}
+        --border: #d8dce2; --accent: #3b6fd4; --warn: #a35a00; --ok: #1f8b4c; }}
 @media (prefers-color-scheme: dark) {{ :root {{ --fg: #e6e8ea; --muted: #9aa1ab; --bg: #14161a;
-        --surface: #1d2025; --border: #33383f; --accent: #6f9bee; --warn: #e0a458; }} }}
+        --surface: #1d2025; --border: #33383f; --accent: #6f9bee; --warn: #e0a458; --ok: #4cc37d; }} }}
 * {{ box-sizing: border-box; }}
 body {{ margin: 0 auto; padding: 20px 16px 40px; max-width: 900px; background: var(--bg); color: var(--fg);
        font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }}
@@ -333,7 +420,12 @@ a {{ color: var(--accent); text-decoration: none; }}
 a:hover {{ text-decoration: underline; }}
 code {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }}
 .muted {{ color: var(--muted); }}
-.stamp {{ margin: 0 0 14px; color: var(--muted); font-size: 13px; }}
+.stamp {{ margin: 0 0 14px; color: var(--muted); font-size: 13px; line-height: 1.6; }}
+.live-btn {{ display: inline-flex; align-items: center; gap: 5px; font: inherit; font-size: 12px; color: var(--fg);
+             background: var(--surface); border: 1px solid var(--border); border-radius: 999px;
+             padding: 1px 9px; cursor: pointer; vertical-align: baseline; }}
+.live-btn::before {{ content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }}
+.live-btn[aria-pressed="true"]::before {{ background: var(--ok); }}
 section {{ margin: 14px 0; }}
 .done {{ border: 1px solid var(--border); border-left: 4px solid var(--accent); border-radius: 6px;
         padding: 10px 12px; background: var(--surface); }}
@@ -350,18 +442,32 @@ section {{ margin: 14px 0; }}
 .track p, .trackhead .muted {{ font-size: 13px; }}
 ul {{ margin: 6px 0; padding-left: 20px; }}
 li {{ margin: 4px 0; }}
+ul.feed {{ list-style: none; padding: 0; margin: 6px 0; }}
+.feed-item {{ margin: 0; padding: 8px 0; border-bottom: 1px solid var(--border); }}
+.feed-item:last-child {{ border-bottom: none; }}
+.feed-meta {{ display: flex; align-items: baseline; gap: 6px 8px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }}
+.feed-title {{ font-size: 14px; line-height: 1.4; margin-top: 2px; overflow-wrap: anywhere; }}
 details {{ margin: 6px 0; }}
 summary {{ cursor: pointer; }}
 footer {{ margin-top: 26px; padding-top: 10px; border-top: 1px solid var(--border); font-size: 13px; color: var(--muted); }}
+@media (max-width: 600px) {{
+  body {{ padding: 14px 12px 32px; }}
+  h1 {{ font-size: 20px; }}
+  .tiles {{ grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }}
+  .tile {{ padding: 8px 10px; }}
+  .big {{ font-size: 20px; }}
+}}
 </style>
 </head>
-<body>
+<body data-rev="{e(full_rev)}" data-generated="{e(generated_iso)}" data-prs-hash="{e(prs_hash)}">
 <header>
 <h1>core-v2 migration tracker</h1>
 <p class="stamp"><a href="https://github.com/{REPO_SLUG}/tree/{BRANCH_NAME}">{e(BRANCH)}</a> @
-<a href="https://github.com/{REPO_SLUG}/commit/{e(full_rev)}"><code>{e(rev)}</code></a> ({e(rev_date)}) ·
-generated {e(generated)} · republished hourly when the tip moves · zero point:
-<a href="https://github.com/{REPO_SLUG}/releases/tag/{e(ZERO_POINT)}"><code>{e(ZERO_POINT)}</code></a></p>
+<a href="https://github.com/{REPO_SLUG}/commit/{e(full_rev)}"><code>{e(rev)}</code></a>
+(<time class="ts" datetime="{e(rev_iso)}" title="{e(rev_full)}">{e(rev_short)}</time>) ·
+generated {e(generated_short)} · checks every 15 min · zero point:
+<a href="https://github.com/{REPO_SLUG}/releases/tag/{e(ZERO_POINT)}"><code>{e(ZERO_POINT)}</code></a> ·
+<button type="button" class="live-btn" id="live-toggle" aria-pressed="true" title="Poll meta.json every 60s while tab is visible">live: on</button></p>
 </header>
 {done_block}
 <section class="tiles">
@@ -385,10 +491,11 @@ generated {e(generated)} · republished hourly when the tip moves · zero point:
 </section>
 {f'<section><h2>Highlights <span class="chip">manual</span></h2><ul>{highlight_html}</ul></section>' if highlight_html else ""}
 {f'<section><h2>Open work <span class="chip">manual</span></h2><ul>{open_html}</ul></section>' if open_html else ""}
+{pr_section_html}
 <section>
 <h2>Recent commits <span class="chip">machine</span></h2>
 <p class="muted">Last {len(feed)} commits on {e(BRANCH)}:</p>
-<ul>{commit_html}</ul>
+<ul class="feed">{commit_html}</ul>
 </section>
 <footer>Every computed number comes from guard-enforced repo files in <a href="https://github.com/{REPO_SLUG}/tree/{BRANCH_NAME}">{e(REPO_SLUG)}</a>:
 <code>scripts/c_subsystem_baseline.json</code> (C/C++ budget), <code>scripts/check_crate_layers.py</code> (crate plan),
@@ -397,15 +504,103 @@ generated {e(generated)} · republished hourly when the tip moves · zero point:
 Track lines, highlights, open work, and the done definition are manual in
 <a href="{TRACKER_URL}/blob/main/tracks.toml"><code>tracks.toml</code></a> and carry their own update dates.
 Regenerate: <code>python3 generate_tracker.py --repo &lt;core-v2 checkout&gt; --out site/index.html</code></footer>
+<script>
+(() => {{
+  function fmtTimes() {{
+    const now = Date.now();
+    const hm = new Intl.DateTimeFormat(undefined, {{ hour: "2-digit", minute: "2-digit", hour12: false }});
+    const md = new Intl.DateTimeFormat(undefined, {{ month: "short", day: "numeric" }});
+    document.querySelectorAll("time.ts[datetime]").forEach((el) => {{
+      const d = new Date(el.getAttribute("datetime"));
+      if (Number.isNaN(d.getTime())) return;
+      const mins = Math.round((now - d.getTime()) / 60000);
+      const prefix = el.dataset.prefix || "";
+      let rel;
+      if (mins < 1) rel = "just now";
+      else if (mins < 60) rel = mins + "m ago · " + hm.format(d);
+      else if (mins < 1440) rel = Math.floor(mins / 60) + "h ago · " + hm.format(d);
+      else rel = md.format(d) + " · " + hm.format(d);
+      el.textContent = prefix + rel;
+      el.title = d.toLocaleString();
+    }});
+  }}
+  fmtTimes();
+  setInterval(fmtTimes, 60000);
+
+  const btn = document.getElementById("live-toggle");
+  if (!btn || location.protocol === "file:") {{
+    if (btn) btn.hidden = true;
+    return;
+  }}
+  let live = localStorage.getItem("tracker_live") !== "0";
+  let timer = null;
+  let lastCheck = 0;
+
+  async function check() {{
+    if (!live || document.visibilityState !== "visible") return;
+    lastCheck = Date.now();
+    try {{
+      const res = await fetch("meta.json?t=" + lastCheck, {{ cache: "no-store" }});
+      if (!res.ok) return;
+      const meta = await res.json();
+      const ds = document.body.dataset;
+      if (
+        meta.generated !== ds.generated ||
+        meta.rev !== ds.rev ||
+        (meta.prs_hash || "") !== (ds.prsHash || "")
+      ) {{
+        location.reload();
+      }}
+    }} catch (_) {{}}
+  }}
+
+  function sync() {{
+    btn.setAttribute("aria-pressed", String(live));
+    btn.textContent = live ? "live: on" : "live: off";
+    if (timer) clearInterval(timer);
+    timer = live ? setInterval(check, 60000) : null;
+  }}
+
+  btn.addEventListener("click", () => {{
+    live = !live;
+    localStorage.setItem("tracker_live", live ? "1" : "0");
+    sync();
+    if (live) check();
+  }});
+  document.addEventListener("visibilitychange", () => {{
+    if (live && document.visibilityState === "visible" && Date.now() - lastCheck > 30000) {{
+      check();
+    }}
+  }});
+  sync();
+}})();
+</script>
 </body>
 </html>
 """,
         encoding="utf-8",
     )
+
+    meta_path = out.with_name("meta.json")
+    meta_path.write_text(
+        json.dumps(
+            {
+                "rev": full_rev,
+                "short_rev": rev,
+                "generated": generated_iso,
+                "prs_hash": prs_hash,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
     print(
-        f"wrote {out} ({rev} @ {rev_date}): C {c_total:,}/{c_files}, Rust {r_loc:,}, "
+        f"wrote {out} ({rev} @ {rev_short}): C {c_total:,}/{c_files}, Rust {r_loc:,}, "
         f"crates {present_named}/{named}, knowledge {kl_resolved}/{kl_total}, "
         f"functions {moved}+{gone} filled / {open_} open, exceptions {len(ceiling_exceptions)}+{len(platform_only)}"
+        + (f", prs {len(prs)}" if prs is not None else "")
     )
 
 
@@ -418,13 +613,15 @@ def main() -> int:
         default=str(Path(__file__).resolve().parent / "tracks.toml"),
         help="manual content file (default: tracks.toml next to this script)",
     )
+    ap.add_argument("--prs", default=None, help="optional open PRs JSON file from GitHub pulls API")
     args = ap.parse_args()
     repo = Path(args.repo).resolve()
     if not (repo / "scripts" / "c_subsystem_baseline.json").is_file():
         print(f"error: {repo} does not look like a core-v2 checkout", file=sys.stderr)
         return 1
     tracks = tomllib.loads(Path(args.tracks).read_text(encoding="utf-8"))
-    render(repo, tracks, Path(args.out))
+    prs_path = Path(args.prs).resolve() if args.prs else None
+    render(repo, tracks, Path(args.out), prs_path=prs_path)
     return 0
 
 

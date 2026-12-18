@@ -16,6 +16,7 @@ Everything except one file is **computed from guard-enforced repo state** on eve
 | Knowledge ledger | `peanuts-docs/development/core/ledger/**/*.tsv` | tracks C driver fixes and notes (`test`, `corpus`, `quirk`, `obsolete` vs `open`) |
 | Function ledger | `peanuts-docs/development/core/functions/**/*.tsv` | every C function or driver/switch branch removal must record where it went (`moved` / `gone`; CI requires 0 `open`) |
 | Commit feed | `git log` of the checked-out rev | the branch is the changelog (PR state is not: davdxpx cherry-picks) |
+| Open PRs | GitHub `pulls?state=open` API (`--prs`) | live open PRs with author, draft/base badges, and `updated_at` timestamps |
 
 `tracks.toml` is the **only manual file**: the done definition, track A–F lines, open work,
 highlights. It carries update dates on the page. The done definition is a `PLACEHOLDER` until
@@ -34,10 +35,15 @@ ledgers, the crate tree, and `git log`, and writes only the `--out` file.
 
 `.github/workflows/publish-tracker.yml` runs on the `main` branch:
 
-- **Hourly (`cron: "7 * * * *"`)**: one `git ls-remote` checks `refs/heads/core-v2` against
-  `.last-rev`; only when the tip moved does it shallow-fetch `core-v2` (and the
-  `pre-c-removal-2026-12-17` zero-point tag), run unit tests, regenerate `site/index.html`,
-  deploy to GitHub Pages, and commit `.last-rev`.
+- **Every 15 minutes (`cron: "3,18,33,48 * * * *"`)**: checks `refs/heads/core-v2` and open PRs
+  against `.last-rev`; only when something changed does it shallow-fetch `core-v2` (and the
+  `pre-c-removal-2026-12-17` zero-point tag), run unit tests, regenerate `site/index.html` +
+  `site/meta.json`, deploy to GitHub Pages, and commit `.last-rev`. Public repos have unlimited
+  Actions minutes, and skipping unchanged runs keeps Pages deploys at ≤4/hr (well under the
+  10/hr soft limit).
+- **Live browser refresh**: `site/index.html` polls `meta.json` every 60 seconds while the tab is
+  visible (toggleable via `live: on/off` in the header) and reloads automatically when a new
+  publish lands.
 - **On push to `main`** (when `generate_tracker.py`, `tracks.toml`, `test_generate_tracker.py`,
   or the workflow itself changes) or **`workflow_dispatch`**: always rebuilds and deploys
   even if `core-v2` has not moved.
