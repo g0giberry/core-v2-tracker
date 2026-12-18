@@ -10,7 +10,6 @@ items = [
   "core-v2 release: frame corpus passes on Mali and Adreno for every part",
   "Next milestone (0.1.6 — first runtime core v2 release): no black objects on Mali's system driver in tested games; MvDK at full speed on an 8 GB Mali handheld; Scarlet building from its NSP in minutes",
 ]
-note = "Based on davdxpx (XOLO)'s notes, 2026-12-18 (0.1.6 introduces runtime core v2; 0.1.0–0.1.5 preceded it). Will read directly from peanuts-docs/development/core/ once checked in."
 
 [[track]]
 id = "A"
