@@ -1,0 +1,57 @@
+# Manual content for the core-v2 migration tracker. Everything else on the page is
+# computed by generate_tracker.py from guard-enforced repo state, so it cannot drift.
+# Update this file when track results are posted in Discord; the page stamps its own
+# generation time and rev. Statuses: "not started" | "in progress" | "mostly landed" | "landed".
+
+[done]
+text = """PLACEHOLDER - needs the maintainer's words. Draft: C runtime retired from the
+line ratchet; parity conformance on 4+ devices; lands in release 0.1.6."""
+note = "Ask what 'finished' means before publishing; the page flags this block until it is real wording."
+
+[[track]]
+id = "A"
+title = "thermal forensics"
+status = "in progress"
+updated = "2026-12-17"
+note = "SMO bisect landed; ub_hazard case carried into the Rust planner. Next: Qualcomm thermal zones (deferred list)."
+
+[[track]]
+id = "B"
+title = "Rust build engine / .pnk"
+status = "mostly landed"
+updated = "2026-12-17"
+note = "8 build crates on core-v2, spvn.c removed, golden parity, NSP/XCI readers. Next: full direct-mode rebuild."
+
+[[track]]
+id = "C"
+title = "EngineConfig / epochs"
+status = "landed"
+updated = "2026-12-17"
+note = "retire_by gates + epoch gates on core-v2."
+
+[[track]]
+id = "D"
+title = "multi-GPU HAL / render graph"
+status = "in progress"
+updated = "2026-12-18"
+note = "B1/B2/B3 planner rules default-on; shadow parity >=99.8% on 4 devices. Next: co-plan execution (off-by-default switch); PR #45 capture sync."
+
+[[track]]
+id = "E"
+title = "companion / app shell"
+status = "landed"
+updated = "2026-12-17"
+note = "Done on core-v2; verified on AYN Thor."
+
+[[track]]
+id = "F"
+title = "conformance / testlab"
+status = "in progress"
+updated = "2026-12-18"
+note = "#16-#21 + desktop lavapipe lane (#46-#50) landed. Next: --inject on RG406V; Thor + RG406V Mali baselines."
+
+[[open_work]]
+text = "PR #45: capture synchronisation - deliberately kept open (g0giberry)."
+
+[[highlight]]
+text = "C-removal wave landed 2026-12-17/18: B1/B2/B3 planner rules on by default, sh_writes moved to rt-rendergraph, BCn C decoder dropped, in-place NSP/XCI RomFS reads."
