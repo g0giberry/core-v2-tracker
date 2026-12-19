@@ -13,6 +13,7 @@ on:
     paths:
       - generate_tracker.py
       - tracks.toml
+      - progress.toml
       - test_generate_tracker.py
       - .github/workflows/publish-tracker.yml
   workflow_dispatch: {}

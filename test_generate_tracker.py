@@ -98,8 +98,9 @@ class TrackerTests(unittest.TestCase):
                 "branch\tif (y)\tfn\tabc1234\t\t\t\t\n",
                 encoding="utf-8",
             )
-            moved, gone, open_, files = gt.function_ledger(repo)
+            moved, gone, open_, files, per_file = gt.function_ledger(repo)
             self.assertEqual((moved, gone, open_, files), (1, 1, 2, 1))
+            self.assertEqual(per_file["engine/gfx/vka_mem.c"], (1, 1, 2))
 
     def test_knowledge_ledger_counts_dispositions(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -274,7 +275,11 @@ class TrackerTests(unittest.TestCase):
             self.assertIn('data-kl-resolved="0"', html_out)
             self.assertIn('data-commit="', html_out)
             self.assertIn('data-pr-updated="', html_out)
-            tracks_section = html_out.split("<h2>Tracks", 1)[1].split("<h2>Highlights", 1)[0]
+            self.assertIn('id="sec-pmap"', html_out)
+            self.assertIn('id="tracks-details"', html_out)
+            self.assertIn('id="eng-details"', html_out)
+            self.assertLess(html_out.index('id="sec-pmap"'), html_out.index('<section class="tiles">'))
+            tracks_section = html_out.split('id="tracks-details"', 1)[1].split('id="eng-details"', 1)[0]
             self.assertNotIn('class="bar"', tracks_section)
             self.assertIn('class="feed-item"', html_out)
             self.assertIn('<time class="ts"', html_out)
@@ -289,6 +294,35 @@ class TrackerTests(unittest.TestCase):
             self.assertEqual(len(meta["prs_hash"]), 12)
             self.assertIn(f'data-generated="{meta["generated"]}"', html_out)
             self.assertIn(f'data-prs-hash="{meta["prs_hash"]}"', html_out)
+
+    def test_progress_toml_seed_and_file_map(self) -> None:
+        prog_path = Path(__file__).resolve().parent / "progress.toml"
+        groups, repo_rel, _ = gt.load_progress(Path("/nonexistent"), prog_path)
+        self.assertIsNone(repo_rel)
+        self.assertEqual(len(groups), 9)
+        total_score = sum(gt.score_cells(g["cells"])[0] for g in groups)
+        total_cells = sum(gt.score_cells(g["cells"])[1] for g in groups)
+        self.assertEqual(total_cells, 105)
+        self.assertAlmostEqual(total_score, 67.5)
+        self.assertEqual(round(100 * total_score / total_cells), 64)
+
+        fmap = gt.build_file_map(
+            layers={"rt-config": "base", "rt-nvn": "backend"},
+            present_crates={"rt-config"},
+            c_files_map={"engine/gfx/vk_android/vka_tex.c": 5000, "engine/host/hle_new.c": 100},
+            ceiling_exceptions=[],
+            fn_per_file={
+                "engine/gfx/vk_android/vka_holes.h": (10, 1, 0),
+                "engine/gfx/vk_android/vka_tex.c": (2, 0, 0),
+            },
+            kl_per_file={},
+        )
+        by_name = {g["name"]: {c["id"]: c["state"] for c in g["cells"]} for g in fmap}
+        self.assertEqual(by_name["Rust crates (LAYERS)"]["rt-config"], "done")
+        self.assertEqual(by_name["Rust crates (LAYERS)"]["rt-nvn"], "open")
+        self.assertEqual(by_name["Vulkan replay (vk_android)"]["vka_holes.h"], "done")
+        self.assertEqual(by_name["Vulkan replay (vk_android)"]["vka_tex.c"], "built")
+        self.assertEqual(by_name["Host & HLE (host)"]["hle_new.c"], "open")
 
 
 if __name__ == "__main__":

@@ -20,11 +20,18 @@ Everything except one file is **computed from guard-enforced repo state** on eve
 | Commit feed | `git log` of the checked-out rev | the branch is the changelog (PR state is not: davdxpx cherry-picks) |
 | Open PRs | GitHub `pulls?state=open` API (`--prs`) | live open PRs with author, draft/base badges, and `updated_at` timestamps |
 
-`tracks.toml` is the **only manual file**: the done definition (seeded from `davdxpx`'s wording,
-and automatically read from `peanuts-docs/development/core/` once checked in), track A–F
-`domain` (`open` vs `closed`), `gaps`, `unknowns`, `verified`, `deferred`, open work, and
-highlights. Percentage progress bars are reserved strictly for closed-domain machine metrics
-(`Knowledge ledger`, `Crate scaffolding`).
+`tracks.toml` and `progress.toml` are the manual files:
+
+- **`progress.toml`**: the 9-group / 105-cell Feature map (soft amber = `built, not default`,
+  blue = `done`, dark/gray = `open`). Automatically switches to reading
+  `peanuts-docs/development/core/progress.{toml,json}` from `davdxpx/core-v2` if checked in.
+  The second tab (**C → Rust files**) is 100% machine-computed from `LAYERS`,
+  `c_subsystem_baseline.json`, and the function/knowledge ledgers.
+- **`tracks.toml`**: the done definition (automatically read from `peanuts-docs/development/core/`
+  once checked in), track A–F `domain` (`open` vs `closed`), `gaps`, `unknowns`, `verified`,
+  `deferred`, open work, and highlights — collapsed by default below Recent commits alongside
+  Engineering & CI guard details. Percentage progress bars are reserved strictly for
+  closed-domain machine metrics (`Knowledge ledger`, `Crate scaffolding`).
 
 ## Run locally (read-only against a checkout)
 

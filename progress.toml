@@ -1,0 +1,157 @@
+# Feature & switch progress map (manual seed matching davdxpx/core-v2 @ 50678d7a6c).
+# States: "done" (1.0, in and proven), "built" (0.5, built but not default), "open" (0.0).
+# If davdxpx checks in peanuts-docs/development/core/progress.{toml,json,tsv}, the
+# generator reads from the repo automatically instead of this file.
+
+baseline = "50678d7a6c"
+updated = "2026-12-19"
+
+[[group]]
+name = "Foundation"
+cells = [
+  { id = "rt-host", state = "done", desc = "Single static Rust link crate (librt_host.a) linked into every host" },
+  { id = "rt-config", state = "done", desc = "Typed immutable PnEngineConfig in crates/rt-config" },
+  { id = "live", state = "done", desc = "Lock-free atomic PnLiveControls for runtime toggles" },
+  { id = "parse", state = "done", desc = "runtime.toml / profile.bin config parser" },
+  { id = "env", state = "done", desc = "Hot-path getenv() denied across engine/gfx and engine/host" },
+  { id = "epochs", state = "done", desc = "Universal epoch gates + retire_by lifecycle enforcement" },
+  { id = "ledger", state = "done", desc = "Function & knowledge ledgers guarding C removals" },
+  { id = "ratchet", state = "done", desc = "Per-file C/C++ line ceiling ratchet (c_subsystem_baseline.json)" },
+  { id = "density", state = "done", desc = "C line-density ratchet preventing statement packing" },
+  { id = "vendor", state = "done", desc = "Vendored Rust dependency & license checks" },
+  { id = "spv-pass", state = "done", desc = "Pure-Rust SPIR-V post-passes (spvn.c removed)" },
+  { id = "jni", state = "done", desc = "Direct Android JNI bridge (libpeanuts_pack.so)" },
+  { id = "corpus", state = "built", desc = "Frame corpus replay harness (built, expanding coverage)" },
+  { id = "ci-names", state = "built", desc = "Working-name / naming hygiene checks in CI" },
+  { id = "branch-prot", state = "open", desc = "Branch protection rules across core-v2 CI checks" },
+]
+
+[[group]]
+name = "Memory"
+cells = [
+  { id = "guest", state = "done", desc = "rt-memory guest address map lookup (replaces C search)" },
+  { id = "holes", state = "done", desc = "rt-memory placed-segment hole table (vka_holes.h removed)" },
+  { id = "lifetime", state = "done", desc = "Generation-checked image/view lifetime retirement" },
+  { id = "strategy", state = "done", desc = "Startup memory strategy choice (PlacedMap / ExportedAlias / Shadow)" },
+  { id = "ahb", state = "done", desc = "AHardwareBuffer alias memory strategy" },
+  { id = "texlimit", state = "done", desc = "Texture cache limit & eviction rules in rt-memory" },
+  { id = "trim", state = "done", desc = "HAL memory-advice cache trimming & work-ahead throttling" },
+  { id = "shadow", state = "done", desc = "ShadowBufferPool GPU write-tracking parity" },
+  { id = "vwin", state = "built", desc = "Virtual window mapping path (built, not default)" },
+  { id = "vmirror", state = "built", desc = "Virtual mirror mapping path (built, not default)" },
+  { id = "budget", state = "built", desc = "Adaptive memory budget enforcement (built, tuning)" },
+  { id = "placed", state = "built", desc = "Placed-memory migration into rt-memory (not yet default)" },
+  { id = "psi-read", state = "open", desc = "Kernel PSI memory-pressure reader integration" },
+  { id = "fc27", state = "open", desc = "EA Sports FC 27 memory/alias issue on Mali" },
+]
+
+[[group]]
+name = "Pass graph"
+cells = [
+  { id = "plan", state = "done", desc = "rt-rendergraph pass planner core" },
+  { id = "lower", state = "done", desc = "Rendergraph lowering to replay commands" },
+  { id = "shadow", state = "done", desc = "DM_VK_RG_SHADOW comparison mode" },
+  { id = "gbar", state = "done", desc = "GPU barrier classification in rt-rendergraph (vka_gbar.h moved)" },
+  { id = "ubtrk", state = "done", desc = "Inline uniform-buffer write tracking" },
+  { id = "graph", state = "done", desc = "Pass graph representation & dependency edges" },
+  { id = "B1", state = "done", desc = "Pass planner rule B1 (default-on)" },
+  { id = "B2", state = "done", desc = "Pass planner rule B2 (default-on)" },
+  { id = "B3", state = "done", desc = "Pass planner rule B3 (default-on)" },
+  { id = "L2", state = "built", desc = "Pass planner rule L2 (built, not default)" },
+  { id = "L7", state = "built", desc = "Pass planner rule L7 (built, not default)" },
+  { id = "B3-early", state = "built", desc = "Rule B3 early-flush optimization (built, not default)" },
+  { id = "B3-buf", state = "built", desc = "Rule B3 quiet buffer reads before pixel shader (built, not default)" },
+  { id = "B3-tgt", state = "open", desc = "Rule B3 target-hazard handling" },
+  { id = "L6", state = "open", desc = "Pass planner rule L6" },
+  { id = "C-draw", state = "open", desc = "Retire remaining C draw/pass logic in vka_draw.c & vka_exec.c" },
+]
+
+[[group]]
+name = "Textures"
+cells = [
+  { id = "format", state = "done", desc = "rt-texture NVN-to-Vulkan format plan" },
+  { id = "upload", state = "done", desc = "rt-texture parallel upload planner" },
+  { id = "bcn-cpu", state = "done", desc = "Pure-Rust BC1-BC7 CPU decoder (C fallback dropped)" },
+  { id = "bc7-tab", state = "done", desc = "Corrected BC7 & BC6H two-subset partition tables" },
+  { id = "viewlearn", state = "built", desc = "rt-texture learned view format table (512 pairs)" },
+  { id = "pool", state = "built", desc = "Texture pool migration (built, not default)" },
+  { id = "xfer", state = "open", desc = "Texture transfer/copy path migration to Rust" },
+  { id = "bcn-gpu", state = "open", desc = "GPU compute-shader BCn transcoder" },
+  { id = "astc", state = "open", desc = "ASTC decoding/transcoding path" },
+  { id = "vka-tex", state = "open", desc = "Retire remaining C monolith engine/gfx/vk_android/vka_tex.c" },
+]
+
+[[group]]
+name = "Shaders"
+cells = [
+  { id = "spec", state = "done", desc = "rt-pso specialization-constant freeze rewrite" },
+  { id = "dual", state = "done", desc = "rt-pso dual-source blending rewrite" },
+  { id = "fout", state = "done", desc = "rt-pso fragment output component rewrite" },
+  { id = "vin", state = "done", desc = "rt-pso vertex input retype rewrite" },
+  { id = "subgrp", state = "done", desc = "Subgroup size handling in shader lowering" },
+  { id = "poolfb", state = "done", desc = "Shader pool fallback handling" },
+  { id = "hascap", state = "done", desc = "Capability-gated SPIR-V lowering" },
+  { id = "facts", state = "done", desc = "Shader read/write facts in rt-rendergraph (sh_writes moved)" },
+  { id = "relay", state = "built", desc = "Shader stage relay rewrite (built, not default)" },
+  { id = "fold", state = "built", desc = "Specialization folding into modules (DM_VK_SPEC_FOLD, default off)" },
+  { id = "posinv", state = "built", desc = "Invariant position outputs (DM_VK_POS_INVARIANT, default off)" },
+  { id = "precise", state = "built", desc = "Precise-depth SPIR-V rewrite (built, not default)" },
+  { id = "spv-rt2", state = "open", desc = "Second-stage runtime SPIR-V migration" },
+  { id = "C-spv", state = "open", desc = "Retire remaining C code in engine/gfx/vk_android/vka_spvpatch.c" },
+  { id = "smo-loop", state = "open", desc = "SMO shader loop hang/codegen fix" },
+]
+
+[[group]]
+name = "HAL"
+cells = [
+  { id = "defaults", state = "done", desc = "Per-backend HAL defaults in rt-gpu-hal" },
+  { id = "facts", state = "done", desc = "Device capability & quirk probing facts" },
+  { id = "guard", state = "done", desc = "Prewarm guard on by default (0 driver branches outside HAL)" },
+  { id = "adapt", state = "done", desc = "Adaptive thermal/RAM controller on its own clock" },
+  { id = "live", state = "done", desc = "Live HAL control wiring" },
+  { id = "prep", state = "done", desc = "Pipeline prewarm/prepare guard migration" },
+  { id = "bcn", state = "done", desc = "Per-format BCn capability mask & fallback selection" },
+  { id = "budget", state = "built", desc = "HAL memory budget advice (built, not default)" },
+  { id = "compat", state = "built", desc = "Signed kit compat.tsv fix table applied to replay" },
+  { id = "lm3", state = "built", desc = "Luigi's Mansion 3 HAL/memory tuning (built, verifying)" },
+]
+
+[[group]]
+name = "Scheduler"
+cells = [
+  { id = "audio", state = "done", desc = "Audio renderer update & catch-up rule in rt-scheduler" },
+  { id = "conceal", state = "built", desc = "Audio underrun concealment (built, not default)" },
+  { id = "depth", state = "built", desc = "Audio output buffer depth recommendation (DM_AUDIO_DEPTH)" },
+  { id = "boost", state = "built", desc = "Audio update thread boost (built, not default)" },
+  { id = "watchdog", state = "built", desc = "Stall watchdog episode rule (built, not default)" },
+  { id = "pacer", state = "open", desc = "Frame pacer migration to rt-scheduler" },
+  { id = "threads", state = "open", desc = "Host thread scheduling migration" },
+]
+
+[[group]]
+name = "Build path"
+cells = [
+  { id = "nocopy", state = "done", desc = "In-place NSP/XCI slice reads (Trinity, Frostbite, KPKA, KTGL)" },
+  { id = "aes", state = "done", desc = "ARM64 hardware AES instructions in nx-romfs" },
+  { id = "mimalloc", state = "done", desc = "mimalloc 2 global allocator in android-pack-jni" },
+  { id = "steplog", state = "done", desc = "Per-step build timing in build log, notification & Builds > History" },
+  { id = "nx-read", state = "built", desc = "Rust nx-romfs reader (DM_NX_READER=rust)" },
+  { id = "workers", state = "built", desc = "Dynamic Prepare worker sizing under memory pressure" },
+  { id = "beside", state = "built", desc = "Rewrite beside split (PN_REWRITE_BESIDE_MEASURED=1)" },
+  { id = "index", state = "open", desc = "Archive indexing optimization for direct mode" },
+  { id = "blkcache", state = "open", desc = "Block cache for repeated direct-mode reads" },
+  { id = "ckpt", state = "open", desc = "Resumable build checkpoints" },
+  { id = "split-rs", state = "open", desc = "Full Rust shader-split cutover in Prepare" },
+]
+
+[[group]]
+name = "Open bugs"
+cells = [
+  { id = "smo-hang", state = "built", desc = "Super Mario Odyssey hang on Mali-G57 r40p0 (fix built, verifying)" },
+  { id = "mvdk-blk", state = "built", desc = "Mario vs. Donkey Kong black objects / perf on 8 GB Mali (0.1.6 milestone)" },
+  { id = "fc27", state = "built", desc = "EA Sports FC 27 alias/texture crash on Mali" },
+  { id = "hog-oom", state = "open", desc = "Hogwarts Legacy out-of-memory crash" },
+  { id = "lm3", state = "open", desc = "Luigi's Mansion 3 RAM growth & FPS drop soak verification" },
+  { id = "mk8d-b", state = "open", desc = "Mario Kart 8 Deluxe visual/rendering bug" },
+  { id = "pr3-pic7", state = "open", desc = "Pikmin/PR3 rendering issue (pic7)" },
+]

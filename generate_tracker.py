@@ -194,14 +194,16 @@ def rust_lines(repo: Path, layers: dict[str, str]) -> tuple[int, int, dict[str, 
     return total, crate_count, by_group
 
 
-def function_ledger(repo: Path) -> tuple[int, int, int, int]:
-    """Return (moved, gone, open_, tsv_count) across peanuts-docs/development/core/functions/**/*.tsv."""
+def function_ledger(repo: Path) -> tuple[int, int, int, int, dict[str, tuple[int, int, int]]]:
+    """Return (moved, gone, open_, tsv_count, per_src_file) across peanuts-docs/development/core/functions/**/*.tsv."""
     moved = gone = open_ = tsv_count = 0
+    per_file: dict[str, tuple[int, int, int]] = {}
     fn_dir = repo / "peanuts-docs" / "development" / "core" / "functions"
     if not fn_dir.is_dir():
-        return 0, 0, 0, 0
+        return 0, 0, 0, 0, per_file
     for tsv in sorted(fn_dir.rglob("*.tsv")):
         tsv_count += 1
+        fm = fg = fo = 0
         for line in tsv.read_text(encoding="utf-8", errors="replace").splitlines()[1:]:
             if not line.strip():
                 continue
@@ -209,11 +211,17 @@ def function_ledger(repo: Path) -> tuple[int, int, int, int]:
             fate = fields[4].strip() if len(fields) > 4 else ""
             if fate == "moved":
                 moved += 1
+                fm += 1
             elif fate == "gone":
                 gone += 1
+                fg += 1
             elif fate in ("", "open"):
                 open_ += 1
-    return moved, gone, open_, tsv_count
+                fo += 1
+        rel = tsv.relative_to(fn_dir).as_posix()
+        src = rel[:-4] if rel.endswith(".tsv") else rel
+        per_file[src] = (fm, fg, fo)
+    return moved, gone, open_, tsv_count, per_file
 
 
 def knowledge_ledger(repo: Path) -> tuple[dict[str, int], int, dict[str, tuple[int, int]]]:
@@ -415,6 +423,146 @@ def load_prs(prs_path: Path | None) -> tuple[list[dict] | None, str]:
     return prs, prs_hash
 
 
+def score_cells(cells: list[dict]) -> tuple[float, int, int]:
+    """Return (score, total, pct) where done=1.0, built=0.5, open=0.0."""
+    total = len(cells)
+    score = 0.0
+    for c in cells:
+        st = str(c.get("state", "open")).strip().lower()
+        if st == "done":
+            score += 1.0
+        elif st == "built":
+            score += 0.5
+    pct = round(100 * score / total) if total else 0
+    return score, total, pct
+
+
+def load_progress(repo: Path, progress_path: Path | None) -> tuple[list[dict], str | None, str]:
+    """Return (groups, repo_rel_path_or_None, baseline_note) for the Feature Progress Map."""
+    for rel in (
+        "peanuts-docs/development/core/progress.toml",
+        "peanuts-docs/development/core/progress.json",
+    ):
+        p = repo / rel
+        if p.is_file():
+            data = json.loads(p.read_text(encoding="utf-8")) if rel.endswith(".json") else tomllib.loads(
+                p.read_text(encoding="utf-8")
+            )
+            groups = data.get("group", data.get("groups", []))
+            base = str(data.get("baseline", "")).strip()
+            return groups, rel, f"Line {base}." if base else f"From {rel}."
+    if progress_path is not None and progress_path.is_file():
+        data = tomllib.loads(progress_path.read_text(encoding="utf-8"))
+        groups = data.get("group", [])
+        base = str(data.get("baseline", "")).strip()
+        upd = str(data.get("updated", "")).strip()
+        note = " · ".join(x for x in (f"Seed {base}" if base else "", f"updated {upd}" if upd else "") if x)
+        return groups, None, note
+    return [], None, ""
+
+
+def build_file_map(
+    layers: dict[str, str],
+    present_crates: set[str],
+    c_files_map: dict[str, int],
+    ceiling_exceptions: list[tuple[str, int, str, int, str]],
+    fn_per_file: dict[str, tuple[int, int, int]],
+    kl_per_file: dict[str, tuple[int, int]],
+) -> list[dict]:
+    """Build machine-computed C->Rust file/crate progress groups."""
+    exc_paths = {p for p, *_ in ceiling_exceptions}
+    state_order = {"done": 0, "built": 1, "open": 2}
+
+    crate_cells = []
+    for name in sorted(layers):
+        in_repo = name in present_crates
+        crate_cells.append(
+            {
+                "id": name,
+                "state": "done" if in_repo else "open",
+                "desc": f"crates/{name} ({layers[name]} layer) — {'present in workspace' if in_repo else 'planned, not yet created'}",
+            }
+        )
+    crate_cells.sort(key=lambda c: (state_order[c["state"]], c["id"]))
+
+    def c_group(label: str, prefixes: tuple[str, ...]) -> dict:
+        all_paths = set()
+        for p in c_files_map:
+            if p.startswith(prefixes) and classify_c_path(p) not in ("tests", "spv"):
+                all_paths.add(p)
+        for p in fn_per_file:
+            if p.startswith(prefixes) and "/tests/" not in p and "/test/" not in p:
+                all_paths.add(p)
+        cells = []
+        for p in sorted(all_paths):
+            in_base = p in c_files_map
+            fm, fg, fo = fn_per_file.get(p, (0, 0, 0))
+            kl_o, kl_t = kl_per_file.get(Path(p).name, (0, 0))
+            kl_done = kl_t - kl_o
+            if not in_base:
+                st = "done"
+                detail = f"retired C file · {fm} moved, {fg} gone"
+            elif (fm + fg > 0) or (p in exc_paths) or (kl_done > 0):
+                st = "built"
+                bits = [f"{c_files_map[p]:,} lines"]
+                if fm + fg:
+                    bits.append(f"{fm} moved/{fg} gone")
+                if kl_t:
+                    bits.append(f"ledger {kl_done}/{kl_t}")
+                if p in exc_paths:
+                    bits.append("baseline exception")
+                detail = " · ".join(bits)
+            else:
+                st = "open"
+                detail = f"{c_files_map[p]:,} lines" + (f" · ledger {kl_done}/{kl_t}" if kl_t else "")
+            cells.append({"id": Path(p).name, "state": st, "desc": f"{p} — {detail}"})
+        cells.sort(key=lambda c: (state_order[c["state"]], c["id"]))
+        return {"name": label, "cells": cells}
+
+    groups = [
+        {"name": "Rust crates (LAYERS)", "cells": crate_cells},
+        c_group("Vulkan replay (vk_android)", ("engine/gfx/vk_android/",)),
+        c_group("NVN & textures (nvn / tex)", ("engine/gfx/nvn/", "engine/gfx/tex/")),
+        c_group("Host & HLE (host)", ("engine/host/",)),
+        c_group("Import & pack_worker", ("engine/peanuts/import/", "engine/peanuts/pack_worker/")),
+    ]
+    return [g for g in groups if g["cells"]]
+
+
+def render_pmap_groups(groups: list[dict], e) -> tuple[str, float, int, int]:
+    """Render progress map group HTML and return (html, total_score, total_cells, total_pct)."""
+    parts = []
+    tot_score = 0.0
+    tot_cells = 0
+    for g in groups:
+        cells = g.get("cells", [])
+        gs, gt, gp = score_cells(cells)
+        tot_score += gs
+        tot_cells += gt
+        cell_btns = []
+        for c in cells:
+            st = str(c.get("state", "open")).strip().lower()
+            if st not in ("done", "built", "open"):
+                st = "open"
+            st_lbl = "done" if st == "done" else ("built, not default" if st == "built" else "open")
+            cid = str(c.get("id", "?"))
+            desc = str(c.get("desc", cid))
+            tip = f"{cid} [{st_lbl}] — {desc}"
+            cell_btns.append(
+                f'<button type="button" class="pmap-cell cell-{st}" '
+                f'data-label="{e(cid)}" data-state="{e(st_lbl)}" data-desc="{e(desc)}" '
+                f'title="{e(tip)}">{e(cid)}</button>'
+            )
+        parts.append(
+            f'<div class="pmap-group">'
+            f'<div class="pmap-ghead"><strong>{e(str(g.get("name", "")))}</strong> '
+            f'<span class="muted">{gp}% ({gs:.1f}/{gt})</span></div>'
+            f'<div class="pmap-grid">{"".join(cell_btns)}</div></div>'
+        )
+    tot_pct = round(100 * tot_score / tot_cells) if tot_cells else 0
+    return "\n".join(parts), tot_score, tot_cells, tot_pct
+
+
 def load_done(repo: Path, tracks: dict) -> tuple[str, list[str], str, str | None]:
     """Return (text, items, note, repo_rel_path_or_None) for the Done definition."""
     done_cfg = tracks.get("done", {})
@@ -454,19 +602,38 @@ def bar(pct: int) -> str:
     return f'<div class="bar"><span style="width:{pct}%"></span></div>'
 
 
-def render(repo: Path, tracks: dict, out: Path, prs_path: Path | None = None) -> None:
+def render(
+    repo: Path,
+    tracks: dict,
+    out: Path,
+    prs_path: Path | None = None,
+    progress_path: Path | None = None,
+) -> None:
     e = html.escape
     c_total, c_files, plat_total, ceiling_exceptions, platform_only, c_cats, c_files_map = c_budget(repo)
     zp = zero_point_budget(repo)
     layers, present, missing, extra = crate_coverage(repo)
     r_loc, r_crates, r_groups = rust_lines(repo, layers)
-    moved, gone, open_, fn_files = function_ledger(repo)
+    moved, gone, open_, fn_files, fn_per_file = function_ledger(repo)
     kl_counts, kl_files, kl_per_file = knowledge_ledger(repo)
     hotspots = c_hotspots(c_files_map, kl_per_file, limit=10)
     debt = guard_debt(repo)
     cert_phys, cert_all = certified_devices(repo)
     feed = commits(repo)
     prs, prs_hash = load_prs(prs_path)
+    feat_groups, prog_repo_rel, prog_note = load_progress(repo, progress_path)
+    file_groups = build_file_map(layers, present, c_files_map, ceiling_exceptions, fn_per_file, kl_per_file)
+    feat_html, feat_score, feat_total, feat_pct = render_pmap_groups(feat_groups, e)
+    file_html, file_score, file_total, file_pct = render_pmap_groups(file_groups, e)
+    prog_chip = '<span class="chip">machine</span>' if prog_repo_rel else '<span class="chip">manual</span>'
+    prog_subtitle = (
+        f"Core v2 {feat_pct}% ({feat_score:.1f}/{feat_total}). One cell is one function or switch."
+        + (f" {prog_note}" if prog_note else "")
+    )
+    file_subtitle = (
+        f"C → Rust file map {file_pct}% ({file_score:.1f}/{file_total}). "
+        "Blue = retired C or live Rust crate, amber = active migration, dark = untouched C."
+    )
 
     full_rev = git(repo, "rev-parse", "HEAD").strip()
     rev = full_rev[:10]
@@ -722,6 +889,32 @@ def render(repo: Path, tracks: dict, out: Path, prs_path: Path | None = None) ->
     extra_txt = f" Unlisted in LAYERS: {', '.join(e(x) for x in extra)}." if extra else ""
     fn_chip = '<span class="chip warn-chip">action needed</span>' if open_ > 0 else '<span class="chip">0 open</span>'
 
+    pmap_section_html = (
+        f'<section class="pmap" id="sec-pmap">'
+        f'<div class="pmap-head"><h2>Progress</h2>'
+        f'<div class="pmap-tabs" role="tablist" aria-label="Progress map view">'
+        f'<button type="button" class="pmap-tab active" role="tab" aria-selected="true" data-tab="feat">'
+        f'Feature map {prog_chip}</button>'
+        f'<button type="button" class="pmap-tab" role="tab" aria-selected="false" data-tab="files">'
+        f'C → Rust files <span class="chip">machine</span></button>'
+        f'</div></div>'
+        f'<div class="pmap-panel" data-panel="feat">'
+        f'<p class="muted pmap-sub">{e(prog_subtitle)}</p>'
+        f'{feat_html or "<p class=muted>No progress groups configured.</p>"}'
+        f'</div>'
+        f'<div class="pmap-panel" data-panel="files" hidden>'
+        f'<p class="muted pmap-sub">{e(file_subtitle)}</p>'
+        f'{file_html}'
+        f'</div>'
+        f'<div class="pmap-legend">'
+        f'<span><i class="sw cell-done"></i> done</span>'
+        f'<span><i class="sw cell-built"></i> built, not default</span>'
+        f'<span><i class="sw cell-open"></i> open</span>'
+        f'</div>'
+        f'<div class="pmap-inspect muted" id="pmap-inspect">Tap or hover any cell for details.</div>'
+        f'</section>'
+    )
+
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(
         f"""<!doctype html>
@@ -732,9 +925,15 @@ def render(repo: Path, tracks: dict, out: Path, prs_path: Path | None = None) ->
 <title>core-v2 migration tracker</title>
 <style>
 :root {{ color-scheme: light dark; --fg: #1a1d21; --muted: #5c636e; --bg: #ffffff; --surface: #f5f6f8;
-        --border: #d8dce2; --accent: #3b6fd4; --warn: #a35a00; --ok: #1f8b4c; --bad: #c9372c; }}
+        --border: #d8dce2; --accent: #3b6fd4; --warn: #a35a00; --ok: #1f8b4c; --bad: #c9372c;
+        --cell-done-bg: #2f6ee5; --cell-done-fg: #ffffff;
+        --cell-built-bg: #f6e3b8; --cell-built-border: #d49b2a; --cell-built-fg: #5c3d00;
+        --cell-open-bg: #eceff3; --cell-open-fg: #5c636e; }}
 @media (prefers-color-scheme: dark) {{ :root {{ --fg: #e6e8ea; --muted: #9aa1ab; --bg: #14161a;
-        --surface: #1d2025; --border: #33383f; --accent: #6f9bee; --warn: #e0a458; --ok: #4cc37d; --bad: #f06c64; }} }}
+        --surface: #1d2025; --border: #33383f; --accent: #6f9bee; --warn: #e0a458; --ok: #4cc37d; --bad: #f06c64;
+        --cell-done-bg: #5b9bff; --cell-done-fg: #0b1628;
+        --cell-built-bg: #3d2e14; --cell-built-border: #a67624; --cell-built-fg: #f0c26b;
+        --cell-open-bg: #1e2228; --cell-open-fg: #8b93a0; }} }}
 * {{ box-sizing: border-box; }}
 body {{ margin: 0 auto; padding: 20px 16px 40px; max-width: 900px; background: var(--bg); color: var(--fg);
        font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }}
@@ -772,6 +971,38 @@ section {{ margin: 14px 0; }}
 .done-body p {{ margin: 4px 0 0; }}
 .done-list {{ margin: 6px 0 4px; padding-left: 18px; font-size: 13px; }}
 .done-list li {{ margin: 3px 0; }}
+.pmap {{ margin: 14px 0 18px; padding: 12px 14px; border: 1px solid var(--border);
+         border-radius: 8px; background: var(--surface); }}
+.pmap-head {{ display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }}
+.pmap-head h2 {{ margin: 0; font-size: 18px; }}
+.pmap-tabs {{ display: flex; gap: 6px; flex-wrap: wrap; }}
+.pmap-tab {{ display: inline-flex; align-items: center; gap: 6px; font: inherit; font-size: 12px; color: var(--muted);
+             background: transparent; border: 1px solid var(--border); border-radius: 999px;
+             padding: 3px 10px; cursor: pointer; }}
+.pmap-tab.active {{ color: var(--fg); background: var(--bg); border-color: var(--accent); font-weight: 600; }}
+.pmap-sub {{ margin: 8px 0 10px; font-size: 13px; }}
+.pmap-group {{ margin: 10px 0; }}
+.pmap-ghead {{ display: flex; gap: 8px; align-items: baseline; font-size: 13px; margin-bottom: 4px; }}
+.pmap-grid {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(76px, 1fr)); gap: 4px; }}
+.pmap-cell {{ padding: 4px 6px; font: 11px/1.25 ui-monospace, SFMono-Regular, Menlo, monospace; text-align: left;
+              border-radius: 3px; border: 1px solid var(--border); overflow: hidden; text-overflow: ellipsis;
+              white-space: nowrap; cursor: pointer; }}
+.pmap-cell.selected {{ outline: 2px solid var(--accent); outline-offset: 1px; }}
+.cell-done {{ background: var(--cell-done-bg); color: var(--cell-done-fg); border-color: transparent; }}
+.cell-built {{ background: var(--cell-built-bg); color: var(--cell-built-fg); border-color: var(--cell-built-border); }}
+.cell-open {{ background: var(--cell-open-bg); color: var(--cell-open-fg); border-color: var(--border); }}
+.pmap-legend {{ display: flex; gap: 14px; flex-wrap: wrap; margin-top: 10px; font-size: 12px; color: var(--muted); }}
+.pmap-legend .sw {{ display: inline-block; width: 10px; height: 10px; border-radius: 2px; vertical-align: -1px;
+                    margin-right: 4px; border: 1px solid var(--border); }}
+.pmap-legend .sw.cell-built {{ border-color: var(--cell-built-border); }}
+.pmap-legend .sw.cell-done {{ border-color: transparent; }}
+.pmap-inspect {{ margin-top: 8px; padding: 6px 8px; border-radius: 4px; background: var(--bg);
+                 border: 1px solid var(--border); font-size: 12px; min-height: 28px; }}
+.fold-section {{ margin: 16px 0; border: 1px solid var(--border); border-radius: 6px;
+                 padding: 8px 12px; background: var(--surface); }}
+.fold-section > summary {{ font-weight: 600; font-size: 14px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }}
+.fold-body {{ margin-top: 10px; }}
+.fold-body h3 {{ font-size: 14px; margin: 14px 0 4px; }}
 .tiles {{ display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }}
 .tile {{ display: block; color: inherit; text-decoration: none; border: 1px solid var(--border);
          border-radius: 6px; padding: 10px 12px; background: var(--surface); transition: border-color 0.15s; }}
@@ -816,10 +1047,12 @@ footer {{ margin-top: 26px; padding-top: 10px; border-top: 1px solid var(--borde
   .tile {{ padding: 8px 10px; }}
   .big {{ font-size: 20px; }}
   .track-body {{ margin-left: 3px; padding-left: 10px; }}
+  .pmap {{ padding: 10px; }}
+  .pmap-grid {{ grid-template-columns: repeat(auto-fill, minmax(64px, 1fr)); }}
 }}
 </style>
 </head>
-<body data-rev="{e(full_rev)}" data-generated="{e(generated_iso)}" data-prs-hash="{e(prs_hash)}" data-core-rt="{core_rt}" data-kl-resolved="{kl_resolved}" data-known-failures="{len(debt['known_failures'])}" data-exceptions="{len(ceiling_exceptions)}" data-certified="{len(cert_phys)}">
+<body data-rev="{e(full_rev)}" data-generated="{e(generated_iso)}" data-prs-hash="{e(prs_hash)}" data-core-rt="{core_rt}" data-kl-resolved="{kl_resolved}" data-known-failures="{len(debt['known_failures'])}" data-exceptions="{len(ceiling_exceptions)}" data-certified="{len(cert_phys)}" data-progress-score="{feat_score:.1f}">
 <header>
 <h1>core-v2 migration tracker</h1>
 <p class="stamp"><a href="https://github.com/{REPO_SLUG}/tree/{BRANCH_NAME}">{e(BRANCH)}</a> @
@@ -830,11 +1063,27 @@ generated {e(generated_short)} · checks every 15 min · zero point:
 <button type="button" class="live-btn" id="live-toggle" aria-pressed="true" title="Poll meta.json every 60s while tab is visible">live: on</button></p>
 </header>
 <div class="since-bar" id="since-bar" hidden><span id="since-text"></span><button type="button" class="live-btn mark-btn" id="mark-read">Mark read</button></div>
+{pmap_section_html}
 <section class="tiles">
 {tile_html}
 </section>
+{pr_section_html}
 <section>
-<h2>Computed from repo guards <span class="chip">machine</span></h2>
+<h2>Recent commits <span class="chip">machine</span></h2>
+<p class="muted">Last {len(feed)} commits on {e(BRANCH)}:</p>
+<ul class="feed">{commit_html}</ul>
+</section>
+<details class="fold-section" id="tracks-details">
+<summary>Tracks A–F, highlights &amp; open work <span class="chip">manual</span></summary>
+<div class="fold-body">
+{chr(10).join(track_rows_html) or "<p class='muted'>No tracks in tracks.toml.</p>"}
+{f'<h3>Highlights</h3><ul>{highlight_html}</ul>' if highlight_html else ""}
+{f'<h3>Open work</h3><ul>{open_html}</ul>' if open_html else ""}
+</div>
+</details>
+<details class="fold-section" id="eng-details">
+<summary>Engineering &amp; CI guard details <span class="chip">machine</span></summary>
+<div class="fold-body">
 <div class="track" id="sec-core-c"><div class="trackhead"><strong>Core C runtime burn-down</strong><span class="muted">{core_rt:,} lines{e(rt_delta_note)}</span></div>
 <div class="track-body"><p class="muted"><code>engine/gfx</code> ({c_cats['gfx']:,}) + <code>engine/host</code> ({c_cats['host']:,}). Other C/C++: {c_cats['other']:,} companion/import/mods · {c_cats['tests']:,} tests · {c_cats['spv']:,} embedded SPV = {c_total:,} total (+{plat_total} platform lines{e(c_delta_note)}). Rust: {r_loc:,} lines across {r_crates} crates ({r_groups['runtime']:,} runtime/base · {r_groups['build']:,} build · {r_groups['tool']:,} tool/test).</p>
 <details><summary>Top {len(hotspots)} remaining C runtime hotspots</summary><ul>{hotspot_html}</ul></details></div></div>
@@ -847,19 +1096,8 @@ generated {e(generated_short)} · checks every 15 min · zero point:
 <details><summary>{len(ceiling_exceptions)} baseline ceiling exceptions + {len(platform_only)} platform-guard-only entries</summary><ul>{exc_html}</ul></details></div></div>
 <div class="track" id="sec-debt"><div class="trackhead"><strong>Guard debt &amp; allowlists</strong><span class="muted">driver branches outside HAL: {debt['driver_branches']} · hotpath env: {len(debt['hotpath_env'])} · rustfmt pending: {len(debt['fmt_pending'])} · known failing tests: {len(debt['known_failures'])}</span></div>
 <div class="track-body"><details><summary>View allowlists &amp; known failing tool tests</summary><ul>{debt_html}</ul></details></div></div>
-</section>
-<section>
-<h2>Tracks <span class="chip">manual</span></h2>
-{chr(10).join(track_rows_html) or "<p class='muted'>No tracks in tracks.toml.</p>"}
-</section>
-{f'<section><h2>Highlights <span class="chip">manual</span></h2><ul>{highlight_html}</ul></section>' if highlight_html else ""}
-{f'<section><h2>Open work <span class="chip">manual</span></h2><ul>{open_html}</ul></section>' if open_html else ""}
-{pr_section_html}
-<section>
-<h2>Recent commits <span class="chip">machine</span></h2>
-<p class="muted">Last {len(feed)} commits on {e(BRANCH)}:</p>
-<ul class="feed">{commit_html}</ul>
-</section>
+</div>
+</details>
 {done_block}
 <footer>Every computed number comes from guard-enforced repo files in <a href="https://github.com/{REPO_SLUG}/tree/{BRANCH_NAME}">{e(REPO_SLUG)}</a>:
 <code>scripts/c_subsystem_baseline.json</code> (C/C++ budget &amp; hotspots), <code>scripts/check_crate_layers.py</code> (crate plan),
@@ -892,6 +1130,49 @@ Regenerate: <code>python3 generate_tracker.py --repo &lt;core-v2 checkout&gt; --
   fmtTimes();
   setInterval(fmtTimes, 60000);
 
+  // Progress map tab switching & cell inspector
+  const inspect = document.getElementById("pmap-inspect");
+  document.querySelectorAll(".pmap-tab").forEach((tab) => {{
+    tab.addEventListener("click", () => {{
+      const name = tab.dataset.tab;
+      document.querySelectorAll(".pmap-tab").forEach((t) => {{
+        const on = t.dataset.tab === name;
+        t.classList.toggle("active", on);
+        t.setAttribute("aria-selected", String(on));
+      }});
+      document.querySelectorAll(".pmap-panel").forEach((p) => {{
+        p.hidden = p.dataset.panel !== name;
+      }});
+      if (inspect) inspect.textContent = "Tap or hover any cell for details.";
+    }});
+  }});
+  function showCell(el) {{
+    if (!inspect) return;
+    inspect.textContent = el.dataset.label + " [" + el.dataset.state + "] — " + el.dataset.desc;
+  }}
+  document.querySelectorAll(".pmap-cell").forEach((el) => {{
+    el.addEventListener("mouseenter", () => showCell(el));
+    el.addEventListener("click", () => {{
+      document.querySelectorAll(".pmap-cell.selected").forEach((s) => s.classList.remove("selected"));
+      el.classList.add("selected");
+      showCell(el);
+    }});
+  }});
+
+  // Auto-open collapsed parent <details> when jumping from a KPI tile
+  document.querySelectorAll('a.tile[href^="#"]').forEach((link) => {{
+    link.addEventListener("click", () => {{
+      const id = link.getAttribute("href").slice(1);
+      const target = document.getElementById(id);
+      if (!target) return;
+      let node = target.parentElement;
+      while (node) {{
+        if (node.tagName === "DETAILS") node.open = true;
+        node = node.parentElement;
+      }}
+    }});
+  }});
+
   const SEEN_KEY = "tracker_seen_v1";
   const sinceBar = document.getElementById("since-bar");
   const sinceText = document.getElementById("since-text");
@@ -912,6 +1193,7 @@ Regenerate: <code>python3 generate_tracker.py --repo &lt;core-v2 checkout&gt; --
       kf: Number(ds.knownFailures || 0),
       exc: Number(ds.exceptions || 0),
       cert: Number(ds.certified || 0),
+      prog: Number(ds.progressScore || 0),
     }};
   }}
 
@@ -965,6 +1247,7 @@ Regenerate: <code>python3 generate_tracker.py --repo &lt;core-v2 checkout&gt; --
         const good = lowerIsGood ? d < 0 : d > 0;
         addBadge(label + " " + (d > 0 ? "+" : "") + d.toLocaleString() + (unit || ""), good ? "good" : "bad");
       }}
+      addDelta("prog", "Progress", "", false);
       addDelta("coreRt", "Core C", " lines", true);
       addDelta("klResolved", "Ledger", "", false);
       addDelta("kf", "Tests", "", true);
@@ -1074,6 +1357,11 @@ def main() -> int:
         help="manual content file (default: tracks.toml next to this script)",
     )
     ap.add_argument("--prs", default=None, help="optional open PRs JSON file from GitHub pulls API")
+    ap.add_argument(
+        "--progress",
+        default=str(Path(__file__).resolve().parent / "progress.toml"),
+        help="feature progress map file (default: progress.toml next to this script)",
+    )
     args = ap.parse_args()
     repo = Path(args.repo).resolve()
     if not (repo / "scripts" / "c_subsystem_baseline.json").is_file():
@@ -1081,7 +1369,8 @@ def main() -> int:
         return 1
     tracks = tomllib.loads(Path(args.tracks).read_text(encoding="utf-8"))
     prs_path = Path(args.prs).resolve() if args.prs else None
-    render(repo, tracks, Path(args.out), prs_path=prs_path)
+    progress_path = Path(args.progress).resolve() if args.progress else None
+    render(repo, tracks, Path(args.out), prs_path=prs_path, progress_path=progress_path)
     return 0
 
 
