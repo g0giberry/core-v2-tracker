@@ -28,6 +28,7 @@ import ast
 import hashlib
 import html
 import json
+import re
 import subprocess
 import sys
 import tomllib
@@ -423,6 +424,351 @@ def load_prs(prs_path: Path | None) -> tuple[list[dict] | None, str]:
     return prs, prs_hash
 
 
+_RG_CONST_RE = re.compile(r"pub\s+const\s+(PN_RG_RULE_[A-Z0-9_]+)\s*:\s*u32\s*=\s*([^;]+);")
+_RG_DEFAULT_RE = re.compile(r"pub\s+const\s+PN_RG_RULES_DEFAULT\s*:\s*u32\s*=\s*([^;]+);")
+_RG_REF_RE = re.compile(r"\b(PN_RG_RULE_[A-Z0-9_]+)\b")
+_RUST_TEST_RE = re.compile(r"^[ \t]*#\[cfg\(test\)\]", re.MULTILINE)
+_RUST_ASSERT_BLOCK_RE = re.compile(r"const\s+_:\s*\(\)\s*=\s*assert!\([^;]*\);", re.DOTALL)
+_ATOMIC_NEW_RE = re.compile(r"Atomic[A-Za-z0-9]+::new\(\s*(.*?)\s*\)$")
+VALID_CELL_STATES = ("done", "built", "open")
+VALID_CHECK_KINDS = ("rg_rule", "rust_default", "c_retired", "env_switch", "symbol_wired", "path_exists")
+
+
+def _eval_u32_expr(expr: str, env: dict[str, int]) -> int:
+    """Evaluate a simple Rust u32 const expression (int literals, 1 << n, |)."""
+    val = 0
+    for raw_part in expr.split("|"):
+        part = raw_part.strip().strip("()")
+        if not part:
+            continue
+        if part in env:
+            val |= env[part]
+        elif "<<" in part:
+            lhs, rhs = part.split("<<", 1)
+            val |= int(lhs.strip().replace("_", ""), 0) << int(rhs.strip().replace("_", ""), 0)
+        else:
+            val |= int(part.replace("_", ""), 0)
+    return val
+
+
+def _strip_rust_tests(text: str) -> str:
+    """Strip Rust `#[cfg(test)]` modules/functions from the tail of a source file."""
+    m = _RUST_TEST_RE.search(text)
+    return text[: m.start()] if m else text
+
+
+def _extract_brace_block(text: str, start_idx: int) -> str:
+    """Return the substring from the first '{' at/after start_idx through its matching '}'."""
+    open_idx = text.find("{", start_idx)
+    if open_idx == -1:
+        return ""
+    depth = 0
+    for i in range(open_idx, len(text)):
+        ch = text[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[open_idx : i + 1]
+    return text[open_idx:]
+
+
+class ProbeContext:
+    """Cached read-only repository probe context for machine-checked Feature Map cells."""
+
+    def __init__(
+        self,
+        repo: Path,
+        c_files_map: dict[str, int],
+        fn_per_file: dict[str, tuple[int, int, int]],
+    ) -> None:
+        self.repo = repo
+        self.c_files_map = c_files_map
+        self.fn_per_file = fn_per_file
+        self._text_cache: dict[str, str | None] = {}
+        self._glob_cache: dict[tuple[str, str, bool], tuple[bool, str | None]] = {}
+        self._rg_cache: tuple[dict[str, int], int, set[str]] | None = None
+        self._env_cache: dict[str, tuple[str, str]] | None = None
+
+    def read_text(self, rel_path: str) -> str | None:
+        if rel_path not in self._text_cache:
+            p = self.repo / rel_path
+            if p.is_file():
+                self._text_cache[rel_path] = p.read_text(encoding="utf-8", errors="replace")
+            else:
+                self._text_cache[rel_path] = None
+        return self._text_cache[rel_path]
+
+    def path_exists(self, rel_path: str) -> bool:
+        return (self.repo / rel_path).exists()
+
+    def parse_rg_rules(self) -> tuple[dict[str, int], int, set[str]]:
+        """Return (rule_bits, default_mask, active_rules) from crates/rt-rendergraph."""
+        if self._rg_cache is not None:
+            return self._rg_cache
+        defs: dict[str, int] = {}
+        default_mask = 0
+        active: set[str] = set()
+        abi_rel = "crates/rt-rendergraph/src/abi.rs"
+        abi_text = self.read_text(abi_rel)
+        if abi_text:
+            abi_code = _strip_rust_tests(abi_text)
+            for m in _RG_CONST_RE.finditer(abi_code):
+                name, expr = m.group(1), m.group(2)
+                try:
+                    defs[name] = _eval_u32_expr(expr, defs)
+                except ValueError:
+                    continue
+            dm = _RG_DEFAULT_RE.search(abi_code)
+            if dm:
+                try:
+                    default_mask = _eval_u32_expr(dm.group(1), defs)
+                except ValueError:
+                    default_mask = 0
+
+        rg_dir = self.repo / "crates" / "rt-rendergraph" / "src"
+        if rg_dir.is_dir():
+            for p in sorted(rg_dir.glob("*.rs")):
+                rel = p.relative_to(self.repo).as_posix()
+                txt = self.read_text(rel) or ""
+                code = _strip_rust_tests(txt)
+                if rel == abi_rel:
+                    code = _RG_CONST_RE.sub("", code)
+                    code = _RG_DEFAULT_RE.sub("", code)
+                    code = _RUST_ASSERT_BLOCK_RE.sub("", code)
+                active.update(_RG_REF_RE.findall(code))
+
+        eng_dir = self.repo / "engine"
+        if eng_dir.is_dir():
+            for ext in ("*.c", "*.h"):
+                for p in sorted(eng_dir.rglob(ext)):
+                    rel = p.relative_to(self.repo).as_posix()
+                    if rel == "engine/include/pn_rendergraph.h" or "/tests/" in rel or "/test/" in rel:
+                        continue
+                    txt = self.read_text(rel) or ""
+                    active.update(_RG_REF_RE.findall(txt))
+
+        self._rg_cache = (defs, default_mask, active)
+        return self._rg_cache
+
+    def parse_env_switches(self) -> dict[str, tuple[str, str]]:
+        """Return mapping name -> (class, meaning) from peanuts-docs/reference/env_switches.tsv."""
+        if self._env_cache is not None:
+            return self._env_cache
+        switches: dict[str, tuple[str, str]] = {}
+        txt = self.read_text("peanuts-docs/reference/env_switches.tsv")
+        if txt:
+            for line in txt.splitlines()[1:]:
+                if not line.strip() or line.lstrip().startswith("#"):
+                    continue
+                parts = line.split("\t")
+                if len(parts) >= 3:
+                    switches[parts[0].strip()] = (parts[1].strip(), parts[2].strip())
+        self._env_cache = switches
+        return switches
+
+    def glob_matches(self, glob_pat: str, regex_pat: str, exclude_tests: bool = True) -> tuple[bool, str | None]:
+        """Return (matched, first_rel_path) searching files matching glob_pat with regex_pat."""
+        key = (glob_pat, regex_pat, exclude_tests)
+        if key in self._glob_cache:
+            return self._glob_cache[key]
+        cre = re.compile(regex_pat)
+        hit: str | None = None
+        for p in sorted(self.repo.glob(glob_pat)):
+            if not p.is_file():
+                continue
+            rel = p.relative_to(self.repo).as_posix()
+            parts = rel.split("/")
+            if "target" in parts and parts[0] == "crates":
+                continue
+            if exclude_tests and (
+                "/tests/" in rel or "/test/" in rel or rel.endswith(("_test.c", "_test.cpp", "_tests.rs", "JvmTest.java"))
+            ):
+                continue
+            txt = self.read_text(rel)
+            if txt is None:
+                continue
+            body = _strip_rust_tests(txt) if (exclude_tests and rel.endswith(".rs")) else txt
+            if cre.search(body):
+                hit = rel
+                break
+        res = (hit is not None, hit)
+        self._glob_cache[key] = res
+        return res
+
+    def rust_default_value(self, rel_path: str, struct_name: str | None, field_name: str) -> str | None:
+        """Extract the default initializer expression for `field_name` in a Rust source file."""
+        txt = self.read_text(rel_path)
+        if not txt:
+            return None
+        code = _strip_rust_tests(txt)
+        scopes: list[str] = []
+        if struct_name:
+            for pat in (
+                rf"\bimpl\s+Default\s+for\s+{re.escape(struct_name)}\b",
+                rf"\bimpl\s+{re.escape(struct_name)}\b",
+            ):
+                for m in re.finditer(pat, code):
+                    scopes.append(_extract_brace_block(code, m.start()))
+            if not scopes:
+                return None
+        else:
+            scopes.append(code)
+        field_re = re.compile(rf"(?m)^\s*{re.escape(field_name)}\s*:\s*([^,\n}}]+)")
+        for scope in scopes:
+            fm = field_re.search(scope)
+            if fm:
+                raw = fm.group(1).strip()
+                am = _ATOMIC_NEW_RE.match(raw)
+                return am.group(1).strip() if am else raw
+        return None
+
+
+def _absent_blockers(ctx: ProbeContext, check: dict) -> list[str]:
+    """Return human-readable list of still-present paths/C files/switches that block 'done'."""
+    blockers: list[str] = []
+    for p in check.get("absent_c", []):
+        if p in ctx.c_files_map:
+            blockers.append(f"{p} ({ctx.c_files_map[p]:,} lines)")
+    for p in check.get("absent_paths", []):
+        if ctx.path_exists(p):
+            blockers.append(p)
+    sw = check.get("absent_switch")
+    if sw and sw in ctx.parse_env_switches():
+        blockers.append(f"switch {sw} still active")
+    return blockers
+
+
+def evaluate_cell(cell: dict, ctx: ProbeContext | None) -> dict:
+    """Evaluate a Feature Map cell using its declarative `check` probe when available."""
+    out = dict(cell)
+    check = cell.get("check")
+    if not check:
+        st = str(cell.get("state", "open")).strip().lower()
+        out["state"] = st if st in VALID_CELL_STATES else "open"
+        out["source"] = "manual"
+        out["evidence"] = str(cell.get("note", "")).strip()
+        return out
+
+    kind = str(check.get("kind", "")).strip()
+    if kind not in VALID_CHECK_KINDS:
+        raise ValueError(f"Unknown check kind {kind!r} for cell {cell.get('id', '?')!r}")
+
+    if ctx is None:
+        st = str(cell.get("state", "open")).strip().lower()
+        out["state"] = st if st in VALID_CELL_STATES else "open"
+        out["source"] = "machine"
+        out["evidence"] = ""
+        return out
+
+    if kind == "rg_rule":
+        rule = str(check["rule"])
+        defs, default_mask, active = ctx.parse_rg_rules()
+        bit = defs.get(rule)
+        if bit is None:
+            state, ev = "open", f"{rule} not defined"
+        elif default_mask & bit:
+            state, ev = "done", f"{rule} in PN_RG_RULES_DEFAULT (0x{default_mask:x})"
+        elif rule in active:
+            state, ev = "built", f"{rule} wired in runtime, not in default mask"
+        else:
+            state, ev = "open", f"{rule} defined only, not wired"
+
+    elif kind == "rust_default":
+        rel = str(check["file"])
+        struct_name = check.get("struct")
+        field_name = str(check["field"])
+        val = ctx.rust_default_value(rel, str(struct_name) if struct_name else None, field_name)
+        done_vals = [str(v).strip() for v in check.get("done", [])]
+        nonzero = bool(check.get("done_if_nonzero", False))
+        if val is None:
+            state, ev = "open", f"{rel}: {field_name} not found"
+        elif val in done_vals:
+            state, ev = "done", f"{rel} {field_name} = {val}"
+        elif nonzero and val not in ("0", "0.0", "0.0f32.to_bits()", "0.0f64.to_bits()", "false", "None"):
+            state, ev = "done", f"{rel} {field_name} = {val}"
+        else:
+            state, ev = "built", f"{rel} {field_name} = {val} (not default-on)"
+
+    elif kind == "c_retired":
+        paths = [str(p) for p in check.get("paths", [])]
+        present = [f"{p} ({ctx.c_files_map[p]:,} lines)" for p in paths if p in ctx.c_files_map]
+        if not present:
+            state, ev = "done", f"retired: {', '.join(paths)}"
+        else:
+            state, ev = "open", f"remaining: {', '.join(present)}"
+
+    elif kind == "env_switch":
+        name = str(check["name"])
+        patterns = [str(p) for p in check.get("default_on_patterns", [])]
+        retired_is_done = bool(check.get("retired_is_done", True))
+        impl_glob = check.get("impl_glob")
+        impl_pat = check.get("impl_pattern")
+        switches = ctx.parse_env_switches()
+        if name in switches:
+            _, meaning = switches[name]
+            is_on = any(re.search(pat, meaning, re.IGNORECASE) for pat in patterns)
+            if is_on:
+                state, ev = "done", f"{name} default-on in env_switches.tsv"
+            else:
+                state, ev = "built", f"{name} present in env_switches.tsv (opt-in)"
+        else:
+            impl_ok = True
+            impl_hit: str | None = None
+            if impl_glob and impl_pat:
+                impl_ok, impl_hit = ctx.glob_matches(str(impl_glob), str(impl_pat))
+            if retired_is_done and impl_ok:
+                ev_hit = f" ({impl_hit})" if impl_hit else ""
+                state, ev = "done", f"{name} retired; live path{ev_hit}"
+            elif impl_ok and impl_glob:
+                state, ev = "built", f"impl in {impl_hit}; no default switch"
+            else:
+                state, ev = "open", f"{name} absent and impl not found"
+
+    elif kind == "symbol_wired":
+        impl_ok, impl_hit = ctx.glob_matches(str(check["impl_glob"]), str(check["impl_pattern"]))
+        if not impl_ok:
+            state, ev = "open", f"pattern not found in {check['impl_glob']}"
+        else:
+            caller_glob = check.get("caller_glob")
+            caller_pat = check.get("caller_pattern")
+            caller_ok = True
+            caller_hit: str | None = None
+            if caller_glob and caller_pat:
+                caller_ok, caller_hit = ctx.glob_matches(str(caller_glob), str(caller_pat))
+            blockers = _absent_blockers(ctx, check)
+            if caller_ok and not blockers:
+                ev = f"{impl_hit}" + (f" -> {caller_hit}" if caller_hit else "")
+                state = "done"
+            else:
+                reasons: list[str] = []
+                if not caller_ok:
+                    reasons.append(f"unwired in {caller_glob}")
+                reasons.extend(blockers)
+                state, ev = "built", f"{impl_hit}; " + ", ".join(reasons)
+
+    elif kind == "path_exists":
+        paths = [str(p) for p in check.get("paths", [])]
+        require_all = bool(check.get("all", True))
+        found = [p for p in paths if ctx.path_exists(p)]
+        ok = (len(found) == len(paths)) if require_all else bool(found)
+        if not ok:
+            missing = [p for p in paths if p not in found]
+            state, ev = "open", f"missing: {', '.join(missing)}"
+        else:
+            blockers = _absent_blockers(ctx, check)
+            if not blockers:
+                state, ev = "done", f"present: {', '.join(found)}"
+            else:
+                state, ev = "built", f"present: {', '.join(found)}; " + ", ".join(blockers)
+
+    out["state"] = state
+    out["source"] = "machine"
+    out["evidence"] = ev
+    return out
+
+
 def score_cells(cells: list[dict]) -> tuple[float, int, int]:
     """Return (score, total, pct) where done=1.0, built=0.5, open=0.0."""
     total = len(cells)
@@ -437,28 +783,54 @@ def score_cells(cells: list[dict]) -> tuple[float, int, int]:
     return score, total, pct
 
 
-def load_progress(repo: Path, progress_path: Path | None) -> tuple[list[dict], str | None, str]:
-    """Return (groups, repo_rel_path_or_None, baseline_note) for the Feature Progress Map."""
+def load_progress(
+    repo: Path,
+    progress_path: Path | None,
+    ctx: ProbeContext | None = None,
+) -> tuple[list[dict], str | None, str, int, int]:
+    """Return (groups, repo_rel_path_or_None, baseline_note, machine_count, manual_count)."""
+    groups: list[dict] = []
+    repo_rel: str | None = None
+    note = ""
+
     for rel in (
         "peanuts-docs/development/core/progress.toml",
         "peanuts-docs/development/core/progress.json",
     ):
         p = repo / rel
         if p.is_file():
-            data = json.loads(p.read_text(encoding="utf-8")) if rel.endswith(".json") else tomllib.loads(
-                p.read_text(encoding="utf-8")
+            data = (
+                json.loads(p.read_text(encoding="utf-8"))
+                if rel.endswith(".json")
+                else tomllib.loads(p.read_text(encoding="utf-8"))
             )
             groups = data.get("group", data.get("groups", []))
             base = str(data.get("baseline", "")).strip()
-            return groups, rel, f"Line {base}." if base else f"From {rel}."
-    if progress_path is not None and progress_path.is_file():
-        data = tomllib.loads(progress_path.read_text(encoding="utf-8"))
-        groups = data.get("group", [])
-        base = str(data.get("baseline", "")).strip()
-        upd = str(data.get("updated", "")).strip()
-        note = " · ".join(x for x in (f"Seed {base}" if base else "", f"updated {upd}" if upd else "") if x)
-        return groups, None, note
-    return [], None, ""
+            repo_rel = rel
+            note = f"Line {base}." if base else f"From {rel}."
+            break
+    else:
+        if progress_path is not None and progress_path.is_file():
+            data = tomllib.loads(progress_path.read_text(encoding="utf-8"))
+            groups = data.get("group", [])
+            base = str(data.get("baseline", "")).strip()
+            upd = str(data.get("updated", "")).strip()
+            note = " · ".join(x for x in (f"Seed {base}" if base else "", f"updated {upd}" if upd else "") if x)
+
+    evaluated_groups: list[dict] = []
+    machine_count = 0
+    manual_count = 0
+    for g in groups:
+        ev_cells = []
+        for c in g.get("cells", []):
+            ec = evaluate_cell(c, ctx)
+            if ec["source"] == "machine":
+                machine_count += 1
+            else:
+                manual_count += 1
+            ev_cells.append(ec)
+        evaluated_groups.append({"name": g.get("name", ""), "cells": ev_cells})
+    return evaluated_groups, repo_rel, note, machine_count, manual_count
 
 
 def build_file_map(
@@ -547,6 +919,12 @@ def render_pmap_groups(groups: list[dict], e) -> tuple[str, float, int, int]:
             st_lbl = "done" if st == "done" else ("built, not default" if st == "built" else "open")
             cid = str(c.get("id", "?"))
             desc = str(c.get("desc", cid))
+            source = str(c.get("source", "")).strip()
+            evidence = str(c.get("evidence", "")).strip()
+            if source == "machine" and evidence:
+                desc = f"{desc} · verified: {evidence}"
+            elif source == "manual":
+                desc = f"{desc} · manual"
             tip = f"{cid} [{st_lbl}] — {desc}"
             cell_btns.append(
                 f'<button type="button" class="pmap-cell cell-{st}" '
@@ -621,22 +999,34 @@ def render(
     cert_phys, cert_all = certified_devices(repo)
     feed = commits(repo)
     prs, prs_hash = load_prs(prs_path)
-    feat_groups, prog_repo_rel, prog_note = load_progress(repo, progress_path)
+    probe_ctx = ProbeContext(repo, c_files_map, fn_per_file)
+    feat_groups, prog_repo_rel, prog_note, feat_machine, feat_manual = load_progress(
+        repo, progress_path, ctx=probe_ctx
+    )
     file_groups = build_file_map(layers, present, c_files_map, ceiling_exceptions, fn_per_file, kl_per_file)
     feat_html, feat_score, feat_total, feat_pct = render_pmap_groups(feat_groups, e)
     file_html, file_score, file_total, file_pct = render_pmap_groups(file_groups, e)
-    prog_chip = '<span class="chip">machine</span>' if prog_repo_rel else '<span class="chip">manual</span>'
+    full_rev = git(repo, "rev-parse", "HEAD").strip()
+    rev = full_rev[:10]
+    if prog_repo_rel or (feat_machine > 0 and feat_manual == 0):
+        prog_chip = '<span class="chip">machine</span>'
+    elif feat_machine > 0:
+        prog_chip = f'<span class="chip">machine · {feat_machine}/{feat_total}</span>'
+    else:
+        prog_chip = '<span class="chip">manual</span>'
+    if feat_machine > 0:
+        prov_note = f"{feat_machine} auto-checked @ {rev}" + (f" · {feat_manual} manual" if feat_manual else "")
+    else:
+        prov_note = prog_note
     prog_subtitle = (
         f"Core v2 {feat_pct}% ({feat_score:.1f}/{feat_total}). One cell is one function or switch."
-        + (f" {prog_note}" if prog_note else "")
+        + (f" {prov_note}" if prov_note else "")
     )
     file_subtitle = (
         f"C → Rust file map {file_pct}% ({file_score:.1f}/{file_total}). "
         "Blue = retired C or live Rust crate, amber = active migration, dark = untouched C."
     )
 
-    full_rev = git(repo, "rev-parse", "HEAD").strip()
-    rev = full_rev[:10]
     rev_iso, rev_short, rev_full = to_utc_iso(git(repo, "log", "-1", "--format=%cI").strip())
     now_utc = datetime.now(timezone.utc)
     generated_iso = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1104,6 +1494,8 @@ generated {e(generated_short)} · checks every 15 min · zero point:
 <code>crates/</code> (Rust lines), <code>peanuts-docs/development/core/ledger/</code> (knowledge ledger),
 <code>peanuts-docs/development/core/functions/</code> (function ledger), <code>scripts/hotpath_env_allowlist.tsv</code>,
 <code>tests/known_failures.tsv</code>, <code>tests/testlab/certified.tsv</code>, and <code>git log</code> (feed).
+Feature Map cell probes live in <a href="{TRACKER_URL}/blob/main/progress.toml"><code>progress.toml</code></a>
+(auto-checked against the repo on every run; Open bugs and external items remain manual).
 Track checklists, highlights, open work, and the done definition are manual in
 <a href="{TRACKER_URL}/blob/main/tracks.toml"><code>tracks.toml</code></a> and carry their own update dates.
 Regenerate: <code>python3 generate_tracker.py --repo &lt;core-v2 checkout&gt; --out site/index.html</code></footer>
@@ -1331,6 +1723,9 @@ Regenerate: <code>python3 generate_tracker.py --repo &lt;core-v2 checkout&gt; --
                 "short_rev": rev,
                 "generated": generated_iso,
                 "prs_hash": prs_hash,
+                "progress_score": feat_score,
+                "progress_total": feat_total,
+                "progress_machine": feat_machine,
             },
             indent=2,
         )

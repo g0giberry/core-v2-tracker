@@ -1,153 +1,154 @@
-# Feature & switch progress map (manual seed matching davdxpx/core-v2 @ 50678d7a6c).
-# States: "done" (1.0, in and proven), "built" (0.5, built but not default), "open" (0.0).
-# If davdxpx checks in peanuts-docs/development/core/progress.{toml,json,tsv}, the
+# Feature & switch progress map.
+# Cells with a `check` table are auto-evaluated against the checked-out core-v2 repo
+# on every run (`done` = 1.0, `built` = 0.5, `open` = 0.0).
+# Only external / empirical items (such as Open bugs and branch protection) remain manual.
+# If davdxpx checks in peanuts-docs/development/core/progress.{toml,json}, the
 # generator reads from the repo automatically instead of this file.
-
-baseline = "50678d7a6c"
-updated = "2026-12-19"
 
 [[group]]
 name = "Foundation"
 cells = [
-  { id = "rt-host", state = "done", desc = "Single static Rust link crate (librt_host.a) linked into every host" },
-  { id = "rt-config", state = "done", desc = "Typed immutable PnEngineConfig in crates/rt-config" },
-  { id = "live", state = "done", desc = "Lock-free atomic PnLiveControls for runtime toggles" },
-  { id = "parse", state = "done", desc = "runtime.toml / profile.bin config parser" },
-  { id = "env", state = "done", desc = "Hot-path getenv() denied across engine/gfx and engine/host" },
-  { id = "epochs", state = "done", desc = "Universal epoch gates + retire_by lifecycle enforcement" },
-  { id = "ledger", state = "done", desc = "Function & knowledge ledgers guarding C removals" },
-  { id = "ratchet", state = "done", desc = "Per-file C/C++ line ceiling ratchet (c_subsystem_baseline.json)" },
-  { id = "density", state = "done", desc = "C line-density ratchet preventing statement packing" },
-  { id = "vendor", state = "done", desc = "Vendored Rust dependency & license checks" },
-  { id = "spv-pass", state = "done", desc = "Pure-Rust SPIR-V post-passes (spvn.c removed)" },
-  { id = "jni", state = "done", desc = "Direct Android JNI bridge (libpeanuts_pack.so)" },
-  { id = "corpus", state = "built", desc = "Frame corpus replay harness (built, expanding coverage)" },
-  { id = "ci-names", state = "built", desc = "Working-name / naming hygiene checks in CI" },
-  { id = "branch-prot", state = "open", desc = "Branch protection rules across core-v2 CI checks" },
+  { id = "rt-host", desc = "Single static Rust link crate (librt_host.a) linked into every host", check = { kind = "path_exists", paths = ["crates/rt-host/Cargo.toml"] } },
+  { id = "rt-config", desc = "Typed immutable PnEngineConfig in crates/rt-config", check = { kind = "symbol_wired", impl_glob = "crates/rt-config/src/*.rs", impl_pattern = "pub struct PnEngineConfig" } },
+  { id = "live", desc = "Lock-free atomic PnLiveControls for runtime toggles", check = { kind = "symbol_wired", impl_glob = "crates/rt-config/src/live.rs", impl_pattern = "pub struct PnLiveControls" } },
+  { id = "parse", desc = "runtime.toml / profile.bin config parser", check = { kind = "path_exists", paths = ["crates/rt-config/src/parse.rs"] } },
+  { id = "env", desc = "Hot-path getenv() denied across engine/gfx and engine/host", check = { kind = "path_exists", paths = ["scripts/check_no_hotpath_env.py"] } },
+  { id = "epochs", desc = "Universal epoch gates + retire_by lifecycle enforcement", check = { kind = "path_exists", paths = ["crates/rt-config/src/epochs.rs"] } },
+  { id = "ledger", desc = "Function & knowledge ledgers guarding C removals", check = { kind = "path_exists", paths = ["scripts/check_function_ledger.py", "scripts/check_knowledge_ledger.py"] } },
+  { id = "ratchet", desc = "Per-file C/C++ line ceiling ratchet (c_subsystem_baseline.json)", check = { kind = "path_exists", paths = ["scripts/c_subsystem_baseline.json", "scripts/check_no_new_c_subsystems.py"] } },
+  { id = "density", desc = "C line-density ratchet preventing statement packing", check = { kind = "path_exists", paths = ["scripts/check_c_density.py"] } },
+  { id = "vendor", desc = "Vendored Rust dependency & license checks", check = { kind = "path_exists", paths = ["scripts/check_rust_vendor.py"] } },
+  { id = "spv-pass", desc = "Pure-Rust SPIR-V post-passes (spvn.c removed)", check = { kind = "symbol_wired", impl_glob = "crates/spv-passes/src/*.rs", impl_pattern = "pub fn ", absent_c = ["engine/gfx/nvn/spvn.c"] } },
+  { id = "jni", desc = "Direct Android JNI bridge (libpeanuts_pack.so)", check = { kind = "path_exists", paths = ["crates/android-pack-jni/Cargo.toml"] } },
+  { id = "corpus", desc = "Frame corpus replay harness", check = { kind = "path_exists", paths = ["tests/conformance/scenarios.toml", "tests/testlab/certified.tsv"], absent_paths = ["tests/conformance/known/any.tsv"] } },
+  { id = "ci-names", desc = "Working-name / naming hygiene checks in CI", check = { kind = "symbol_wired", impl_glob = "scripts/rust_core_gate.py", impl_pattern = "check_no_working_name\\.py", caller_glob = ".github/workflows/*.yml", caller_pattern = "rust_core_gate\\.py" } },
+  { id = "branch-prot", state = "open", desc = "GitHub branch protection rules across core-v2 CI checks (external repo setting)" },
 ]
 
 [[group]]
 name = "Memory"
 cells = [
-  { id = "guest", state = "done", desc = "rt-memory guest address map lookup (replaces C search)" },
-  { id = "holes", state = "done", desc = "rt-memory placed-segment hole table (vka_holes.h removed)" },
-  { id = "lifetime", state = "done", desc = "Generation-checked image/view lifetime retirement" },
-  { id = "strategy", state = "done", desc = "Startup memory strategy choice (PlacedMap / ExportedAlias / Shadow)" },
-  { id = "ahb", state = "done", desc = "AHardwareBuffer alias memory strategy" },
-  { id = "texlimit", state = "done", desc = "Texture cache limit & eviction rules in rt-memory" },
-  { id = "trim", state = "done", desc = "HAL memory-advice cache trimming & work-ahead throttling" },
-  { id = "shadow", state = "done", desc = "ShadowBufferPool GPU write-tracking parity" },
-  { id = "vwin", state = "built", desc = "Virtual window mapping path (built, not default)" },
-  { id = "vmirror", state = "built", desc = "Virtual mirror mapping path (built, not default)" },
-  { id = "budget", state = "built", desc = "Adaptive memory budget enforcement (built, tuning)" },
-  { id = "placed", state = "built", desc = "Placed-memory migration into rt-memory (not yet default)" },
-  { id = "psi-read", state = "open", desc = "Kernel PSI memory-pressure reader integration" },
+  { id = "guest", desc = "rt-memory guest address map lookup (replaces C search)", check = { kind = "symbol_wired", impl_glob = "crates/rt-memory/src/guest.rs", impl_pattern = "pub fn ", caller_glob = "engine/gfx/vk_android/*.c", caller_pattern = "pn_mem_gs_" } },
+  { id = "holes", desc = "rt-memory placed-segment hole table (vka_holes.h removed)", check = { kind = "symbol_wired", impl_glob = "crates/rt-memory/src/ffi.rs", impl_pattern = "pn_mem_holes_new", absent_c = ["engine/gfx/vk_android/vka_holes.h"] } },
+  { id = "lifetime", desc = "Generation-checked image/view lifetime retirement", check = { kind = "rust_default", file = "crates/rt-gpu-hal/src/hal.rs", field = "mem_lifetime", done = ["true"] } },
+  { id = "strategy", desc = "Startup memory strategy choice (PlacedMap / ExportedAlias / Shadow)", check = { kind = "symbol_wired", impl_glob = "crates/rt-memory/src/strategy.rs", impl_pattern = "pub (fn|struct|enum) " } },
+  { id = "ahb", desc = "AHardwareBuffer alias memory strategy", check = { kind = "rust_default", file = "crates/rt-config/src/vulkan.rs", struct = "PnMemConfig", field = "fd_alias", done = ["true"] } },
+  { id = "texlimit", desc = "Texture cache limit & eviction rules in rt-memory", check = { kind = "symbol_wired", impl_glob = "crates/rt-memory/src/texlimit.rs", impl_pattern = "pub fn ", caller_glob = "engine/gfx/vk_android/*.c", caller_pattern = "pn_mem_tl_" } },
+  { id = "trim", desc = "HAL memory-advice cache trimming & work-ahead throttling", check = { kind = "symbol_wired", impl_glob = "crates/rt-memory/src/trim.rs", impl_pattern = "pub fn ", caller_glob = "engine/gfx/vk_android/*.c", caller_pattern = "pn_mem_(up_cap|bg_hold)" } },
+  { id = "shadow", desc = "ShadowBufferPool GPU write-tracking parity", check = { kind = "symbol_wired", impl_glob = "crates/rt-memory/src/shadow.rs", impl_pattern = "pub " } },
+  { id = "vwin", desc = "Virtual window mapping path (DM_VK_VWIN)", check = { kind = "rust_default", file = "crates/rt-config/src/vulkan.rs", struct = "PnMemConfig", field = "vwin", done = ["true"] } },
+  { id = "vmirror", desc = "Virtual mirror mapping path (DM_VK_VMIRROR)", check = { kind = "rust_default", file = "crates/rt-config/src/live.rs", struct = "PnLiveControls", field = "vmirror", done = ["true"] } },
+  { id = "budget", desc = "Adaptive memory budget advice in rt-gpu-hal", check = { kind = "symbol_wired", impl_glob = "crates/rt-gpu-hal/src/budget.rs", impl_pattern = "pub fn ", caller_glob = "engine/gfx/vk_android/*.c", caller_pattern = "pn_hal_tex_cache_cap_mb" } },
+  { id = "placed", desc = "Placed guest memory pools on GPU (DM_VK_PLACED)", check = { kind = "rust_default", file = "crates/rt-config/src/vulkan.rs", struct = "PnMemConfig", field = "placed", done = ["true"] } },
+  { id = "psi-read", desc = "Kernel PSI memory-pressure reader integration", check = { kind = "symbol_wired", impl_glob = "crates/rt-gpu-hal/src/live.rs", impl_pattern = "fn read_psi", caller_glob = "engine/gfx/vk_android/*.c", caller_pattern = "pn_hal_memory_sample" } },
   { id = "fc27", state = "open", desc = "EA Sports FC 27 memory/alias issue on Mali" },
 ]
 
 [[group]]
 name = "Pass graph"
 cells = [
-  { id = "plan", state = "done", desc = "rt-rendergraph pass planner core" },
-  { id = "lower", state = "done", desc = "Rendergraph lowering to replay commands" },
-  { id = "shadow", state = "done", desc = "DM_VK_RG_SHADOW comparison mode" },
-  { id = "gbar", state = "done", desc = "GPU barrier classification in rt-rendergraph (vka_gbar.h moved)" },
-  { id = "ubtrk", state = "done", desc = "Inline uniform-buffer write tracking" },
-  { id = "graph", state = "done", desc = "Pass graph representation & dependency edges" },
-  { id = "B1", state = "done", desc = "Pass planner rule B1 (default-on)" },
-  { id = "B2", state = "done", desc = "Pass planner rule B2 (default-on)" },
-  { id = "B3", state = "done", desc = "Pass planner rule B3 (default-on)" },
-  { id = "L2", state = "built", desc = "Pass planner rule L2 (built, not default)" },
-  { id = "L7", state = "built", desc = "Pass planner rule L7 (built, not default)" },
-  { id = "B3-early", state = "built", desc = "Rule B3 early-flush optimization (built, not default)" },
-  { id = "B3-buf", state = "built", desc = "Rule B3 quiet buffer reads before pixel shader (built, not default)" },
-  { id = "B3-tgt", state = "open", desc = "Rule B3 target-hazard handling" },
-  { id = "L6", state = "open", desc = "Pass planner rule L6" },
-  { id = "C-draw", state = "open", desc = "Retire remaining C draw/pass logic in vka_draw.c & vka_exec.c" },
+  { id = "plan", desc = "rt-rendergraph pass planner core", check = { kind = "symbol_wired", impl_glob = "crates/rt-rendergraph/src/plan.rs", impl_pattern = "pub fn " } },
+  { id = "lower", desc = "Rendergraph lowering to replay commands", check = { kind = "symbol_wired", impl_glob = "crates/rt-rendergraph/src/lower.rs", impl_pattern = "pub fn " } },
+  { id = "shadow", desc = "DM_VK_RG_SHADOW comparison mode", check = { kind = "symbol_wired", impl_glob = "crates/rt-rendergraph/src/shadow.rs", impl_pattern = "pub ", caller_glob = "engine/gfx/vk_android/*.c", caller_pattern = "pn_rg_" } },
+  { id = "gbar", desc = "GPU barrier classification in rt-rendergraph (vka_gbar.h moved)", check = { kind = "symbol_wired", impl_glob = "crates/rt-rendergraph/src/gbar.rs", impl_pattern = "pub ", absent_c = ["engine/gfx/vk_android/vka_gbar.h"] } },
+  { id = "ubtrk", desc = "Inline uniform-buffer write tracking", check = { kind = "symbol_wired", impl_glob = "crates/rt-rendergraph/src/ubtrk.rs", impl_pattern = "pub " } },
+  { id = "graph", desc = "Pass graph representation & dependency edges", check = { kind = "symbol_wired", impl_glob = "crates/rt-rendergraph/src/graph.rs", impl_pattern = "pub " } },
+  { id = "B1", desc = "Pass planner rule B1 (inline update barrier)", check = { kind = "rg_rule", rule = "PN_RG_RULE_B1_UB_BARRIER" } },
+  { id = "B2", desc = "Pass planner rule B2 (inline update keep)", check = { kind = "rg_rule", rule = "PN_RG_RULE_B2_UB_KEEP" } },
+  { id = "B3", desc = "Pass planner rule B3 (pass-end barrier narrow)", check = { kind = "rg_rule", rule = "PN_RG_RULE_B3_END_NARROW" } },
+  { id = "L2", desc = "Pass planner rule L2 (queued clear folding)", check = { kind = "rg_rule", rule = "PN_RG_RULE_L2_CLEAR" } },
+  { id = "L7", desc = "Pass planner rule L7 (depth/stencil store none)", check = { kind = "rg_rule", rule = "PN_RG_RULE_L7_DS_NONE" } },
+  { id = "B3-early", desc = "Rule B3 early-flush optimization", check = { kind = "rg_rule", rule = "PN_RG_RULE_B3_EARLY" } },
+  { id = "B3-buf", desc = "Rule B3 quiet buffer reads before pixel shader", check = { kind = "rg_rule", rule = "PN_RG_RULE_B3_BUFFERS" } },
+  { id = "rt-keep", desc = "Pass planner rule RT_SERIAL_KEEP (preserve render-target serial)", check = { kind = "rg_rule", rule = "PN_RG_RULE_RT_SERIAL_KEEP" } },
+  { id = "B3-tgt", desc = "Rule B3 target-hazard handling", check = { kind = "rg_rule", rule = "PN_RG_RULE_B3_TGT" } },
+  { id = "L6", desc = "Pass planner rule L6 (overwrite discard)", check = { kind = "rg_rule", rule = "PN_RG_RULE_L6_OVERWRITE" } },
+  { id = "C-draw", desc = "Retire remaining C draw/pass logic in vka_draw.c & vka_exec.c", check = { kind = "c_retired", paths = ["engine/gfx/vk_android/vka_draw.c", "engine/gfx/vk_android/vka_exec.c"] } },
 ]
 
 [[group]]
 name = "Textures"
 cells = [
-  { id = "format", state = "done", desc = "rt-texture NVN-to-Vulkan format plan" },
-  { id = "upload", state = "done", desc = "rt-texture parallel upload planner" },
-  { id = "bcn-cpu", state = "done", desc = "Pure-Rust BC1-BC7 CPU decoder (C fallback dropped)" },
-  { id = "bc7-tab", state = "done", desc = "Corrected BC7 & BC6H two-subset partition tables" },
-  { id = "viewlearn", state = "built", desc = "rt-texture learned view format table (512 pairs)" },
-  { id = "pool", state = "built", desc = "Texture pool migration (built, not default)" },
-  { id = "xfer", state = "open", desc = "Texture transfer/copy path migration to Rust" },
-  { id = "bcn-gpu", state = "open", desc = "GPU compute-shader BCn transcoder" },
-  { id = "astc", state = "open", desc = "ASTC decoding/transcoding path" },
-  { id = "vka-tex", state = "open", desc = "Retire remaining C monolith engine/gfx/vk_android/vka_tex.c" },
+  { id = "format", desc = "rt-texture NVN-to-Vulkan format plan", check = { kind = "symbol_wired", impl_glob = "crates/rt-texture/src/format.rs", impl_pattern = "pub fn ", caller_glob = "engine/gfx/vk_android/*.c", caller_pattern = "pn_tex_format_plan" } },
+  { id = "upload", desc = "rt-texture parallel upload planner", check = { kind = "symbol_wired", impl_glob = "crates/rt-texture/src/upload.rs", impl_pattern = "pub fn ", caller_glob = "engine/gfx/vk_android/*.c", caller_pattern = "pn_tex_upload_plan_" } },
+  { id = "bcn-cpu", desc = "Pure-Rust BC1-BC7 CPU decoder (thin C bridge only)", check = { kind = "symbol_wired", impl_glob = "crates/rt-texture/src/ffi.rs", impl_pattern = "pn_tex_bcn_decode_rows", caller_glob = "engine/gfx/vk_android/*.c", caller_pattern = "pn_tex_bcn_decode_rows" } },
+  { id = "bc7-tab", desc = "BC7 & BC6H partition tables in rt-gpu-hal", check = { kind = "symbol_wired", impl_glob = "crates/rt-gpu-hal/src/bcn.rs", impl_pattern = "BC7_|P2_|PARTITION|ANCHOR" } },
+  { id = "viewlearn", desc = "rt-texture learned view format table (DM_VK_VIEW_LEARN)", check = { kind = "rust_default", file = "crates/rt-config/src/live.rs", struct = "PnLiveControls", field = "view_learn", done = ["true"] } },
+  { id = "pool", desc = "Texture pool feedback flags in rt-texture", check = { kind = "symbol_wired", impl_glob = "crates/rt-texture/src/pool.rs", impl_pattern = "pub fn ", caller_glob = "engine/gfx/vk_android/*.c", caller_pattern = "pn_tex_pool_fb_flags" } },
+  { id = "xfer", desc = "Texture transfer/copy path migration to Rust", check = { kind = "symbol_wired", impl_glob = "crates/rt-texture/src/*.rs", impl_pattern = "pub extern \"C\" fn pn_tex_(copy|xfer|transfer)" } },
+  { id = "bcn-gpu", desc = "GPU compute-shader BCn transcoder", check = { kind = "symbol_wired", impl_glob = "crates/rt-texture/src/*.rs", impl_pattern = "bcn_gpu|transcode_compute" } },
+  { id = "astc", desc = "ASTC decoding/transcoding path in rt-texture", check = { kind = "symbol_wired", impl_glob = "crates/rt-texture/src/*.rs", impl_pattern = "astc_decode|ASTC_BLOCK" } },
+  { id = "vka-tex", desc = "Retire remaining C monolith engine/gfx/vk_android/vka_tex.c", check = { kind = "c_retired", paths = ["engine/gfx/vk_android/vka_tex.c"] } },
 ]
 
 [[group]]
 name = "Shaders"
 cells = [
-  { id = "spec", state = "done", desc = "rt-pso specialization-constant freeze rewrite" },
-  { id = "dual", state = "done", desc = "rt-pso dual-source blending rewrite" },
-  { id = "fout", state = "done", desc = "rt-pso fragment output component rewrite" },
-  { id = "vin", state = "done", desc = "rt-pso vertex input retype rewrite" },
-  { id = "subgrp", state = "done", desc = "Subgroup size handling in shader lowering" },
-  { id = "poolfb", state = "done", desc = "Shader pool fallback handling" },
-  { id = "hascap", state = "done", desc = "Capability-gated SPIR-V lowering" },
-  { id = "facts", state = "done", desc = "Shader read/write facts in rt-rendergraph (sh_writes moved)" },
-  { id = "relay", state = "built", desc = "Shader stage relay rewrite (built, not default)" },
-  { id = "fold", state = "built", desc = "Specialization folding into modules (DM_VK_SPEC_FOLD, default off)" },
-  { id = "posinv", state = "built", desc = "Invariant position outputs (DM_VK_POS_INVARIANT, default off)" },
-  { id = "precise", state = "built", desc = "Precise-depth SPIR-V rewrite (built, not default)" },
-  { id = "spv-rt2", state = "open", desc = "Second-stage runtime SPIR-V migration" },
-  { id = "C-spv", state = "open", desc = "Retire remaining C code in engine/gfx/vk_android/vka_spvpatch.c" },
-  { id = "smo-loop", state = "open", desc = "SMO shader loop hang/codegen fix" },
+  { id = "spec", desc = "rt-pso specialization-constant freeze rewrite", check = { kind = "symbol_wired", impl_glob = "crates/rt-pso/src/spec_freeze.rs", impl_pattern = "pub fn ", caller_glob = "engine/gfx/vk_android/*.c", caller_pattern = "pn_pso_spec_freeze" } },
+  { id = "dual", desc = "rt-pso dual-source blending rewrite", check = { kind = "symbol_wired", impl_glob = "crates/rt-pso/src/dual_src.rs", impl_pattern = "pub fn ", caller_glob = "engine/gfx/vk_android/*.c", caller_pattern = "pn_pso_dual_src" } },
+  { id = "fout", desc = "rt-pso fragment output component rewrite", check = { kind = "symbol_wired", impl_glob = "crates/rt-pso/src/fout_comps.rs", impl_pattern = "pub fn ", caller_glob = "engine/gfx/vk_android/*.c", caller_pattern = "pn_pso_fout_comps" } },
+  { id = "vin", desc = "rt-pso vertex input retype & format lookup", check = { kind = "symbol_wired", impl_glob = "crates/rt-pso/src/vin_retype.rs", impl_pattern = "pub fn ", caller_glob = "engine/gfx/vk_android/*.c", caller_pattern = "pn_pso_vin_(retype|format)" } },
+  { id = "subgrp", desc = "Subgroup size handling in rt-pso", check = { kind = "symbol_wired", impl_glob = "crates/rt-pso/src/subgroup_rows.rs", impl_pattern = "pub fn ", caller_glob = "engine/gfx/vk_android/*.c", caller_pattern = "pn_pso_subgroup_rows" } },
+  { id = "poolfb", desc = "Shader pool fallback handling in rt-pso", check = { kind = "symbol_wired", impl_glob = "crates/rt-pso/src/pool_fb.rs", impl_pattern = "pub fn ", caller_glob = "engine/gfx/vk_android/*.c", caller_pattern = "pn_pso_pool_fb" } },
+  { id = "hascap", desc = "Capability-gated SPIR-V lowering in rt-pso", check = { kind = "symbol_wired", impl_glob = "crates/rt-pso/src/has_cap.rs", impl_pattern = "pub fn ", caller_glob = "engine/gfx/vk_android/*.c", caller_pattern = "pn_pso_has_cap" } },
+  { id = "facts", desc = "Shader read/write facts in rt-rendergraph (sh_writes moved)", check = { kind = "symbol_wired", impl_glob = "crates/rt-pso/src/facts.rs", impl_pattern = "pub fn ", caller_glob = "engine/gfx/vk_android/*.c", caller_pattern = "pn_pso_facts_get" } },
+  { id = "clip-dist", desc = "Clean-room ClipDistance[0] lowering in rt-pso", check = { kind = "symbol_wired", impl_glob = "crates/rt-pso/src/clip_dist.rs", impl_pattern = "pub fn lower_clip_dist_vertex", caller_glob = "crates/rt-pso/src/relay_cache.rs", caller_pattern = "clip_dist" } },
+  { id = "relay", desc = "Shader stage relay rewrite (DM_VK_POOL_RELAY)", check = { kind = "rust_default", file = "crates/rt-config/src/vulkan.rs", struct = "PnShaderConfig", field = "pool_relay", done = ["1"] } },
+  { id = "fold", desc = "Specialization folding into modules (DM_VK_SPEC_FOLD)", check = { kind = "rust_default", file = "crates/rt-config/src/vulkan.rs", struct = "PnShaderConfig", field = "spec_fold", done = ["true"] } },
+  { id = "posinv", desc = "Invariant position outputs (DM_VK_POS_INVARIANT)", check = { kind = "rust_default", file = "crates/rt-config/src/vulkan.rs", struct = "PnShaderConfig", field = "pos_invariant", done = ["true"] } },
+  { id = "precise", desc = "Precise-depth SPIR-V rewrite (DM_VK_SPV_RT retired)", check = { kind = "env_switch", name = "DM_VK_SPV_RT", default_on_patterns = ["default\\s*(?:=\\s*)?(?:1|on|true)\\b"], retired_is_done = true, impl_glob = "crates/rt-pso/src/precise_depth.rs", impl_pattern = "pub fn " } },
+  { id = "spv-rt2", desc = "Second-stage runtime SPIR-V migration", check = { kind = "c_retired", paths = ["engine/gfx/vk_android/vka_spvpatch.c"] } },
+  { id = "C-spv", desc = "Retire remaining C code in engine/gfx/vk_android/vka_spvpatch.c", check = { kind = "c_retired", paths = ["engine/gfx/vk_android/vka_spvpatch.c"] } },
+  { id = "smo-loop", state = "open", desc = "SMO shader loop hang/codegen fix (empirical device bug)" },
 ]
 
 [[group]]
 name = "HAL"
 cells = [
-  { id = "defaults", state = "done", desc = "Per-backend HAL defaults in rt-gpu-hal" },
-  { id = "facts", state = "done", desc = "Device capability & quirk probing facts" },
-  { id = "guard", state = "done", desc = "Prewarm guard on by default (0 driver branches outside HAL)" },
-  { id = "adapt", state = "done", desc = "Adaptive thermal/RAM controller on its own clock" },
-  { id = "live", state = "done", desc = "Live HAL control wiring" },
-  { id = "prep", state = "done", desc = "Pipeline prewarm/prepare guard migration" },
-  { id = "bcn", state = "done", desc = "Per-format BCn capability mask & fallback selection" },
-  { id = "budget", state = "built", desc = "HAL memory budget advice (built, not default)" },
-  { id = "compat", state = "built", desc = "Signed kit compat.tsv fix table applied to replay" },
-  { id = "lm3", state = "built", desc = "Luigi's Mansion 3 HAL/memory tuning (built, verifying)" },
+  { id = "defaults", desc = "Per-backend HAL defaults in rt-gpu-hal", check = { kind = "symbol_wired", impl_glob = "crates/rt-gpu-hal/src/defaults.rs", impl_pattern = "pub " } },
+  { id = "facts", desc = "Device capability & quirk probing facts", check = { kind = "symbol_wired", impl_glob = "crates/rt-gpu-hal/src/device_facts.rs", impl_pattern = "pub " } },
+  { id = "guard", desc = "Prewarm guard (0 driver branches outside HAL)", check = { kind = "rust_default", file = "crates/rt-config/src/vulkan.rs", struct = "PnPsoConfig", field = "pso_prep_guard", done = ["true"] } },
+  { id = "adapt", desc = "Adaptive thermal/RAM controller on its own clock", check = { kind = "symbol_wired", impl_glob = "crates/rt-gpu-hal/src/adaptive.rs", impl_pattern = "pub fn ", caller_glob = "engine/gfx/vk_android/*.c", caller_pattern = "pn_hal_live_" } },
+  { id = "live", desc = "Live HAL control wiring", check = { kind = "symbol_wired", impl_glob = "crates/rt-gpu-hal/src/live.rs", impl_pattern = "pub extern \"C\" fn pn_hal_live_", caller_glob = "engine/gfx/vk_android/*.c", caller_pattern = "pn_hal_live_" } },
+  { id = "prep", desc = "Pipeline prewarm/prepare guard migration", check = { kind = "symbol_wired", impl_glob = "crates/rt-gpu-hal/src/prep_guard.rs", impl_pattern = "pub extern \"C\" fn pn_prep_", caller_glob = "engine/gfx/vk_android/*.c", caller_pattern = "pn_prep_" } },
+  { id = "bcn", desc = "Per-format BCn capability mask & fallback selection", check = { kind = "symbol_wired", impl_glob = "crates/rt-gpu-hal/src/bcn.rs", impl_pattern = "pub " } },
+  { id = "budget", desc = "HAL memory budget advice", check = { kind = "symbol_wired", impl_glob = "crates/rt-gpu-hal/src/budget.rs", impl_pattern = "pub ", caller_glob = "engine/gfx/vk_android/*.c", caller_pattern = "pn_hal_tex_cache_cap_mb" } },
+  { id = "compat", desc = "Signed kit compat.tsv fix table applied to replay", check = { kind = "rust_default", file = "crates/rt-config/src/vulkan.rs", struct = "PnVulkanDevConfig", field = "compat", done = ["true"] } },
+  { id = "lm3", state = "built", desc = "Luigi's Mansion 3 HAL/memory tuning (empirical verification)" },
 ]
 
 [[group]]
 name = "Scheduler"
 cells = [
-  { id = "audio", state = "done", desc = "Audio renderer update & catch-up rule in rt-scheduler" },
-  { id = "conceal", state = "built", desc = "Audio underrun concealment (built, not default)" },
-  { id = "depth", state = "built", desc = "Audio output buffer depth recommendation (DM_AUDIO_DEPTH)" },
-  { id = "boost", state = "built", desc = "Audio update thread boost (built, not default)" },
-  { id = "watchdog", state = "built", desc = "Stall watchdog episode rule (built, not default)" },
-  { id = "pacer", state = "open", desc = "Frame pacer migration to rt-scheduler" },
-  { id = "threads", state = "open", desc = "Host thread scheduling migration" },
+  { id = "audio", desc = "Audio renderer update & catch-up rule in rt-scheduler", check = { kind = "symbol_wired", impl_glob = "crates/rt-scheduler/src/audio.rs", impl_pattern = "pub ", caller_glob = "engine/**/*.c", caller_pattern = "pn_sched_audio_update_step" } },
+  { id = "conceal", desc = "Audio underrun concealment (DM_AUDIO_CONCEAL)", check = { kind = "env_switch", name = "DM_AUDIO_CONCEAL", default_on_patterns = ["default\\s*(?:=\\s*)?(?:1|on|true)\\b"], retired_is_done = true, impl_glob = "crates/rt-scheduler/src/conceal.rs", impl_pattern = "pub " } },
+  { id = "depth", desc = "Audio output buffer depth recommendation (DM_AUDIO_DEPTH)", check = { kind = "env_switch", name = "DM_AUDIO_DEPTH", default_on_patterns = ["default\\s*(?:=\\s*)?(?:1|on|true)\\b"], retired_is_done = true, impl_glob = "crates/rt-scheduler/src/audio.rs", impl_pattern = "audio_depth" } },
+  { id = "boost", desc = "Audio update thread boost (DM_AUDREN_BOOST)", check = { kind = "env_switch", name = "DM_AUDREN_BOOST", default_on_patterns = ["default\\s*(?:=\\s*)?(?:1|on|true)\\b"], retired_is_done = true, impl_glob = "crates/rt-scheduler/src/audio.rs", impl_pattern = "audio_update_boost" } },
+  { id = "watchdog", desc = "Stall watchdog episode rule (DM_VK_WATCHDOG)", check = { kind = "rust_default", file = "crates/rt-config/src/live.rs", struct = "PnLiveControls", field = "watchdog_s_bits", done_if_nonzero = true } },
+  { id = "pacer", desc = "Frame pacer migration to rt-scheduler", check = { kind = "symbol_wired", impl_glob = "crates/rt-scheduler/src/*.rs", impl_pattern = "pn_sched_pace|frame_pacer" } },
+  { id = "threads", desc = "Host thread scheduling migration to rt-scheduler", check = { kind = "symbol_wired", impl_glob = "crates/rt-scheduler/src/*.rs", impl_pattern = "pn_sched_thread|thread_sched" } },
 ]
 
 [[group]]
 name = "Build path"
 cells = [
-  { id = "nocopy", state = "done", desc = "In-place NSP/XCI slice reads (Trinity, Frostbite, KPKA, KTGL)" },
-  { id = "aes", state = "done", desc = "ARM64 hardware AES instructions in nx-romfs" },
-  { id = "mimalloc", state = "done", desc = "mimalloc 2 global allocator in android-pack-jni" },
-  { id = "steplog", state = "done", desc = "Per-step build timing in build log, notification & Builds > History" },
-  { id = "nx-read", state = "built", desc = "Rust nx-romfs reader (DM_NX_READER=rust)" },
-  { id = "workers", state = "built", desc = "Dynamic Prepare worker sizing under memory pressure" },
-  { id = "beside", state = "built", desc = "Rewrite beside split (PN_REWRITE_BESIDE_MEASURED=1)" },
-  { id = "index", state = "open", desc = "Archive indexing optimization for direct mode" },
-  { id = "blkcache", state = "open", desc = "Block cache for repeated direct-mode reads" },
-  { id = "ckpt", state = "open", desc = "Resumable build checkpoints" },
-  { id = "split-rs", state = "open", desc = "Full Rust shader-split cutover in Prepare" },
+  { id = "nocopy", desc = "In-place NSP/XCI slice reads (Trinity, Frostbite, KPKA, KTGL)", check = { kind = "path_exists", paths = ["crates/archives/src/nx/direct.rs"] } },
+  { id = "aes", desc = "Hardware-accelerated AES-128 in crates/archives", check = { kind = "symbol_wired", impl_glob = "crates/archives/src/nx/crypto.rs", impl_pattern = "aes::Aes128" } },
+  { id = "mimalloc", desc = "mimalloc global allocator in android-pack-jni", check = { kind = "symbol_wired", impl_glob = "crates/android-pack-jni/Cargo.toml", impl_pattern = "mimalloc" } },
+  { id = "steplog", desc = "Per-step build timing in build log, notification & Builds > History", check = { kind = "path_exists", paths = ["app/src/jvmtest/java/dev/peanuts/build/BuildHistoryJvmTest.java"] } },
+  { id = "nx-read", desc = "Rust nx-romfs reader (DM_NX_READER=rust)", check = { kind = "env_switch", name = "DM_NX_READER", default_on_patterns = ["default\\s*(?:=\\s*)?(?:rust|on|true)\\b"], retired_is_done = true, impl_glob = "crates/nx-romfs/src/lib.rs", impl_pattern = "pub " } },
+  { id = "workers", desc = "Dynamic Prepare worker sizing under memory pressure", check = { kind = "symbol_wired", impl_glob = "app/src/ondevice/java/dev/peanuts/app/PackService.java", impl_pattern = "mem\\.workers" } },
+  { id = "beside", desc = "Rewrite beside split (PN_REWRITE_BESIDE_MEASURED)", check = { kind = "symbol_wired", impl_glob = "app/src/ondevice/java/dev/peanuts/app/PackService.java", impl_pattern = "PN_REWRITE_BESIDE_MEASURED" } },
+  { id = "index", desc = "Archive indexing optimization for direct mode", check = { kind = "symbol_wired", impl_glob = "crates/archives/src/nx/*.rs", impl_pattern = "pub struct .*Index|fn build_index" } },
+  { id = "blkcache", desc = "Block cache for repeated direct-mode reads", check = { kind = "symbol_wired", impl_glob = "crates/archives/src/nx/nca.rs", impl_pattern = "struct BlockCache" } },
+  { id = "ckpt", desc = "Resumable build checkpoints (DM_SPLIT_RESUME)", check = { kind = "env_switch", name = "DM_SPLIT_RESUME", default_on_patterns = ["default\\s*(?:=\\s*)?(?:1|on|true)\\b"], retired_is_done = false, impl_glob = "packer/shader_split.py", impl_pattern = "class ScanCache" } },
+  { id = "split-rs", desc = "Rust shader-split cutover in Prepare", check = { kind = "symbol_wired", impl_glob = "crates/shader-split/src/lib.rs", impl_pattern = "pub ", caller_glob = "app/src/main/java/dev/peanuts/build/RustPackCutover.java", caller_pattern = "splitShaders", absent_paths = ["packer/shader_split.py"] } },
 ]
 
 [[group]]
 name = "Open bugs"
 cells = [
-  { id = "smo-hang", state = "built", desc = "Super Mario Odyssey hang on Mali-G57 r40p0 (fix built, verifying)" },
+  { id = "smo-hang", state = "built", desc = "Super Mario Odyssey hang on Mali-G57 r40p0 (empirical verification)" },
   { id = "mvdk-blk", state = "built", desc = "Mario vs. Donkey Kong black objects / perf on 8 GB Mali (0.1.6 milestone)" },
   { id = "fc27", state = "built", desc = "EA Sports FC 27 alias/texture crash on Mali" },
   { id = "hog-oom", state = "open", desc = "Hogwarts Legacy out-of-memory crash" },

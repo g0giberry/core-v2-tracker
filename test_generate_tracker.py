@@ -297,14 +297,20 @@ class TrackerTests(unittest.TestCase):
 
     def test_progress_toml_seed_and_file_map(self) -> None:
         prog_path = Path(__file__).resolve().parent / "progress.toml"
-        groups, repo_rel, _ = gt.load_progress(Path("/nonexistent"), prog_path)
+        groups, repo_rel, _, machine_cnt, manual_cnt = gt.load_progress(Path("/nonexistent"), prog_path, ctx=None)
         self.assertIsNone(repo_rel)
         self.assertEqual(len(groups), 9)
-        total_score = sum(gt.score_cells(g["cells"])[0] for g in groups)
-        total_cells = sum(gt.score_cells(g["cells"])[1] for g in groups)
-        self.assertEqual(total_cells, 105)
-        self.assertAlmostEqual(total_score, 67.5)
-        self.assertEqual(round(100 * total_score / total_cells), 64)
+        self.assertGreater(machine_cnt, 80)
+        self.assertGreater(manual_cnt, 0)
+
+        for g in groups:
+            ids = [c["id"] for c in g["cells"]]
+            self.assertEqual(len(ids), len(set(ids)), f"duplicate cell IDs in {g['name']}")
+            for c in g["cells"]:
+                if "check" in c:
+                    self.assertIn(c["check"].get("kind"), gt.VALID_CHECK_KINDS)
+                else:
+                    self.assertIn(c.get("state"), gt.VALID_CELL_STATES)
 
         fmap = gt.build_file_map(
             layers={"rt-config": "base", "rt-nvn": "backend"},
@@ -323,6 +329,141 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(by_name["Vulkan replay (vk_android)"]["vka_holes.h"], "done")
         self.assertEqual(by_name["Vulkan replay (vk_android)"]["vka_tex.c"], "built")
         self.assertEqual(by_name["Host & HLE (host)"]["hle_new.c"], "open")
+
+    def test_probe_engine_all_kinds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            rg_src = repo / "crates" / "rt-rendergraph" / "src"
+            rg_src.mkdir(parents=True)
+            (rg_src / "abi.rs").write_text(
+                "pub const PN_RG_RULE_B1: u32 = 1 << 0;\n"
+                "pub const PN_RG_RULE_L2: u32 = 1 << 1;\n"
+                "pub const PN_RG_RULE_L6: u32 = 1 << 2;\n"
+                "pub const PN_RG_RULES_DEFAULT: u32 = 0x1;\n"
+                "const _: () = assert!(PN_RG_RULES_DEFAULT == PN_RG_RULE_B1);\n"
+                "fn run(mask: u32) -> bool { (mask & PN_RG_RULE_L2) != 0 }\n"
+                "#[cfg(test)]\n"
+                "mod tests { const _X: u32 = PN_RG_RULE_L6; }\n",
+                encoding="utf-8",
+            )
+            cfg_src = repo / "crates" / "rt-config" / "src"
+            cfg_src.mkdir(parents=True)
+            (cfg_src / "live.rs").write_text(
+                "impl PnLiveControls {\n"
+                "    pub fn new() -> Self {\n"
+                "        Self {\n"
+                "            vmirror: AtomicBool::new(false),\n"
+                "            view_learn: AtomicBool::new(true),\n"
+                "            watchdog_s_bits: AtomicU32::new(0.0f32.to_bits()),\n"
+                "        }\n"
+                "    }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (cfg_src / "vulkan.rs").write_text(
+                "impl Default for PnMemConfig {\n"
+                "    fn default() -> Self {\n"
+                "        Self {\n"
+                "            vwin: true,\n"
+                "        }\n"
+                "    }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (repo / "peanuts-docs" / "reference").mkdir(parents=True)
+            (repo / "peanuts-docs" / "reference" / "env_switches.tsv").write_text(
+                "name\tclass\tmeaning\n"
+                "DM_OPT_IN\tswitch\t`1` enables opt-in mode (default off)\n"
+                "DM_DEF_ON\tswitch\t`0` disables feature (default 1)\n",
+                encoding="utf-8",
+            )
+            (repo / "engine" / "gfx").mkdir(parents=True)
+            (repo / "engine" / "gfx" / "caller.c").write_text("void f() { pn_foo(); }\n", encoding="utf-8")
+            (repo / "crates" / "demo" / "src").mkdir(parents=True)
+            (repo / "crates" / "demo" / "src" / "lib.rs").write_text(
+                "pub fn foo() {}\n#[cfg(test)]\nmod t { pub fn only_in_test() {} }\n",
+                encoding="utf-8",
+            )
+
+            ctx = gt.ProbeContext(
+                repo,
+                c_files_map={"engine/gfx/old.c": 120},
+                fn_per_file={},
+            )
+
+            # rg_rule: default / active / defined-only (test ref ignored)
+            self.assertEqual(gt.evaluate_cell({"id": "b1", "check": {"kind": "rg_rule", "rule": "PN_RG_RULE_B1"}}, ctx)["state"], "done")
+            self.assertEqual(gt.evaluate_cell({"id": "l2", "check": {"kind": "rg_rule", "rule": "PN_RG_RULE_L2"}}, ctx)["state"], "built")
+            self.assertEqual(gt.evaluate_cell({"id": "l6", "check": {"kind": "rg_rule", "rule": "PN_RG_RULE_L6"}}, ctx)["state"], "open")
+
+            # rust_default: plain Default + AtomicBool + nonzero float bits
+            self.assertEqual(
+                gt.evaluate_cell(
+                    {"id": "vwin", "check": {"kind": "rust_default", "file": "crates/rt-config/src/vulkan.rs", "struct": "PnMemConfig", "field": "vwin", "done": ["true"]}},
+                    ctx,
+                )["state"],
+                "done",
+            )
+            self.assertEqual(
+                gt.evaluate_cell(
+                    {"id": "vm", "check": {"kind": "rust_default", "file": "crates/rt-config/src/live.rs", "struct": "PnLiveControls", "field": "vmirror", "done": ["true"]}},
+                    ctx,
+                )["state"],
+                "built",
+            )
+            self.assertEqual(
+                gt.evaluate_cell(
+                    {"id": "wd", "check": {"kind": "rust_default", "file": "crates/rt-config/src/live.rs", "struct": "PnLiveControls", "field": "watchdog_s_bits", "done_if_nonzero": True}},
+                    ctx,
+                )["state"],
+                "built",
+            )
+
+            # c_retired
+            self.assertEqual(gt.evaluate_cell({"id": "gone", "check": {"kind": "c_retired", "paths": ["engine/gfx/gone.c"]}}, ctx)["state"], "done")
+            self.assertEqual(gt.evaluate_cell({"id": "old", "check": {"kind": "c_retired", "paths": ["engine/gfx/old.c"]}}, ctx)["state"], "open")
+
+            # env_switch: opt-in / default-on / retired-is-done
+            self.assertEqual(gt.evaluate_cell({"id": "s1", "check": {"kind": "env_switch", "name": "DM_OPT_IN", "default_on_patterns": ["default 1"]}}, ctx)["state"], "built")
+            self.assertEqual(gt.evaluate_cell({"id": "s2", "check": {"kind": "env_switch", "name": "DM_DEF_ON", "default_on_patterns": ["default 1"]}}, ctx)["state"], "done")
+            self.assertEqual(
+                gt.evaluate_cell(
+                    {"id": "s3", "check": {"kind": "env_switch", "name": "DM_RETIRED", "retired_is_done": True, "impl_glob": "crates/demo/src/*.rs", "impl_pattern": "pub fn foo"}},
+                    ctx,
+                )["state"],
+                "done",
+            )
+
+            # symbol_wired: test exclusion, caller check, absent_c blocker
+            self.assertEqual(
+                gt.evaluate_cell(
+                    {"id": "w1", "check": {"kind": "symbol_wired", "impl_glob": "crates/demo/src/*.rs", "impl_pattern": "pub fn foo", "caller_glob": "engine/gfx/*.c", "caller_pattern": "pn_foo"}},
+                    ctx,
+                )["state"],
+                "done",
+            )
+            self.assertEqual(
+                gt.evaluate_cell(
+                    {"id": "w2", "check": {"kind": "symbol_wired", "impl_glob": "crates/demo/src/*.rs", "impl_pattern": "pub fn foo", "absent_c": ["engine/gfx/old.c"]}},
+                    ctx,
+                )["state"],
+                "built",
+            )
+            self.assertEqual(
+                gt.evaluate_cell(
+                    {"id": "w3", "check": {"kind": "symbol_wired", "impl_glob": "crates/demo/src/*.rs", "impl_pattern": "only_in_test"}},
+                    ctx,
+                )["state"],
+                "open",
+            )
+
+            # path_exists
+            self.assertEqual(gt.evaluate_cell({"id": "p1", "check": {"kind": "path_exists", "paths": ["crates/demo/src/lib.rs"]}}, ctx)["state"], "done")
+            self.assertEqual(gt.evaluate_cell({"id": "p2", "check": {"kind": "path_exists", "paths": ["crates/demo/src/missing.rs"]}}, ctx)["state"], "open")
+
+            # manual fallback
+            m = gt.evaluate_cell({"id": "m1", "state": "built", "desc": "bug"}, ctx)
+            self.assertEqual((m["state"], m["source"]), ("built", "manual"))
 
 
 if __name__ == "__main__":
