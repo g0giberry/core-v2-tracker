@@ -161,7 +161,7 @@ class TrackerTests(unittest.TestCase):
             self.assertEqual(len(phys), 1)
             self.assertEqual(len(all_p), 2)
 
-    def test_render_zero_point_escaping_and_done_note(self) -> None:
+    def test_render_escaping_and_done_note(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"
             out = Path(tmp) / "out" / "index.html"
@@ -176,8 +176,7 @@ class TrackerTests(unittest.TestCase):
             )
             init_git_repo(repo)
             subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
-            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "zero <point>"], check=True)
-            subprocess.run(["git", "-C", str(repo), "tag", gt.ZERO_POINT], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "initial commit"], check=True)
 
             (repo / "scripts" / "c_subsystem_baseline.json").write_text(
                 json.dumps({"files": {"engine/a.c": 100, "engine/b.c": {"ceiling": 80, "platform_lines": 5, "platform_exception": "x86_64 <guard>"}}}),
@@ -258,7 +257,7 @@ class TrackerTests(unittest.TestCase):
             self.assertEqual(text_r, "Repo summary.")
             self.assertEqual(items_r, ["Item A", "Item B"])
             self.assertEqual(rel_r, "peanuts-docs/development/core/done.md")
-            self.assertIn("-20 lines, +0 files vs zero point", html_out)
+            self.assertNotIn("zero point", html_out.lower())
             self.assertIn("x86_64 &lt;guard&gt;", html_out)
             self.assertIn("shrink &lt;c&gt;", html_out)
             self.assertIn("Highlight &lt;1&gt;", html_out)
@@ -505,8 +504,7 @@ class TrackerTests(unittest.TestCase):
             )
 
             init_git_repo(repo)
-            rev_zero = commit_at(repo, "zero point", now - 48 * 3600)
-            subprocess.run(["git", "-C", str(repo), "tag", gt.ZERO_POINT], check=True)
+            rev_48h = commit_at(repo, "48h baseline", now - 48 * 3600)
 
             # Side branch commit at now - 30h (must be ignored by --first-parent)
             subprocess.run(["git", "-C", str(repo), "checkout", "-q", "-b", "side"], check=True)
@@ -549,8 +547,8 @@ class TrackerTests(unittest.TestCase):
             commit_at(repo, "l7 default on", now - 3600)
 
             # Verify --first-parent ignores rev_side for 24h window
-            r24, _ = gt.resolve_window_rev(repo, "24h", 24 * 3600, now)
-            self.assertEqual(r24, rev_zero)
+            r24, _ = gt.resolve_window_rev(repo, 24 * 3600, now)
+            self.assertEqual(r24, rev_48h)
             self.assertNotEqual(r24, rev_side)
 
             # Verify 6h picks rev_merge (after 10h, before 1h) with L7=built and a.c=180
@@ -565,11 +563,12 @@ class TrackerTests(unittest.TestCase):
                 html_out.split('<script id="pmap-windows-data" type="application/json">', 1)[1].split("</script>", 1)[0]
             )
             wins = payload["windows"]
+            self.assertNotIn("zero", wins)
             self.assertFalse(wins["7d"]["available"])
-            self.assertTrue(wins["zero"]["available"])
-            self.assertEqual(wins["zero"]["base_rev"], rev_zero[:10])
-            self.assertEqual(wins["zero"]["feat"]["changes"]["Pass graph/L7"], {"from": "open", "to": "done", "dir": "up"})
-            self.assertEqual(wins["zero"]["kpis"]["core_rt"], -50)
+            self.assertTrue(wins["24h"]["available"])
+            self.assertEqual(wins["24h"]["base_rev"], rev_48h[:10])
+            self.assertEqual(wins["24h"]["feat"]["changes"]["Pass graph/L7"], {"from": "open", "to": "done", "dir": "up"})
+            self.assertEqual(wins["24h"]["kpis"]["core_rt"], -50)
 
             self.assertTrue(wins["6h"]["available"])
             self.assertEqual(wins["6h"]["feat"]["changes"]["Pass graph/L7"], {"from": "built", "to": "done", "dir": "up"})

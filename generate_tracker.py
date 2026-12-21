@@ -40,20 +40,17 @@ from pathlib import Path
 REPO_SLUG = "davdxpx/peanuts-native"
 BRANCH_NAME = "core-v2"
 BRANCH = "davdxpx/core-v2"
-ZERO_POINT = "pre-c-removal-2026-12-17"
 TRACKER_URL = "https://github.com/g0giberry/core-v2-tracker"
 STATUS_WIDTH = {"not started": 0, "in progress": 50, "mostly landed": 75, "landed": 100, "done": 100}
 
 RUNTIME_LAYERS = {"base", "runtime", "backend", "link"}
 BUILD_LAYERS = {"build"}
-TIME_WINDOWS: list[tuple[str, str, int | None]] = [
-    ("zero", "Zero point", None),
+TIME_WINDOWS: list[tuple[str, str, int]] = [
     ("7d", "7d", 7 * 86400),
     ("24h", "24h", 24 * 3600),
     ("6h", "6h", 6 * 3600),
 ]
 WINDOW_LABELS = {
-    "zero": "since zero point",
     "7d": "last 7d",
     "24h": "last 24h",
     "6h": "last 6h",
@@ -141,31 +138,6 @@ def c_budget(
         breakdown[classify_c_path(path)] += ceiling
         files_map[path] = ceiling
     return total, count, platform_total, ceiling_exceptions, platform_only, breakdown, files_map
-
-
-def zero_point_budget(repo: Path, ref: str = ZERO_POINT) -> tuple[int, int, int] | None:
-    """Return (total_ceiling, file_count, core_runtime_ceiling) at the zero-point tag, or None if unavailable."""
-    r = subprocess.run(
-        ["git", "-C", str(repo), "show", f"{ref}:scripts/c_subsystem_baseline.json"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    if r.returncode != 0:
-        return None
-    try:
-        data = json.loads(r.stdout)
-    except json.JSONDecodeError:
-        return None
-    files = data.get("files", {})
-    total = core_rt = 0
-    for path, v in files.items():
-        n = int(v["ceiling"]) if isinstance(v, dict) else int(v)
-        total += n
-        if classify_c_path(path) in ("gfx", "host"):
-            core_rt += n
-    return total, len(files), core_rt
 
 
 def crate_coverage(repo: Path) -> tuple[dict[str, str], set[str], list[str], list[str]]:
@@ -923,27 +895,17 @@ def build_file_map(
     return [g for g in groups if g["cells"]]
 
 
-def resolve_window_rev(repo: Path, key: str, seconds: int | None, now_ts: int) -> tuple[str | None, int]:
+def resolve_window_rev(repo: Path, seconds: int, now_ts: int) -> tuple[str | None, int]:
     """Return (baseline_full_hash_or_None, first_parent_commit_count) for a time window."""
-    if key == "zero":
-        r = subprocess.run(
-            ["git", "-C", str(repo), "rev-parse", "--verify", f"{ZERO_POINT}^{{commit}}"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-        rev = r.stdout.strip() if r.returncode == 0 else ""
-    else:
-        cutoff = now_ts - (seconds or 0)
-        r = subprocess.run(
-            ["git", "-C", str(repo), "rev-list", "--first-parent", "-1", f"--before={cutoff}", "HEAD"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-        rev = r.stdout.strip() if r.returncode == 0 else ""
+    cutoff = now_ts - seconds
+    r = subprocess.run(
+        ["git", "-C", str(repo), "rev-list", "--first-parent", "-1", f"--before={cutoff}", "HEAD"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    rev = r.stdout.strip() if r.returncode == 0 else ""
     if not rev:
         return None, 0
     cnt = subprocess.run(
@@ -1098,7 +1060,7 @@ def compute_time_windows(
     resolved: dict[str, tuple[str | None, int]] = {}
     unique_revs: set[str] = set()
     for key, _label, secs in TIME_WINDOWS:
-        rev, cnt = resolve_window_rev(repo, key, secs, now_ts)
+        rev, cnt = resolve_window_rev(repo, secs, now_ts)
         resolved[key] = (rev, cnt)
         if rev and rev != cur_rev:
             unique_revs.add(rev)
@@ -1262,7 +1224,6 @@ def render(
 ) -> None:
     e = html.escape
     c_total, c_files, plat_total, ceiling_exceptions, platform_only, c_cats, c_files_map = c_budget(repo)
-    zp = zero_point_budget(repo)
     layers, present, missing, extra = crate_coverage(repo)
     r_loc, r_crates, r_groups = rust_lines(repo, layers)
     moved, gone, open_, fn_files, fn_per_file = function_ledger(repo)
@@ -1388,19 +1349,6 @@ def render(
     done_text, done_items, done_note, done_file = load_done(repo, tracks)
     placeholder = done_text.upper().startswith("PLACEHOLDER")
 
-    if zp is not None:
-        zp_lines, zp_files, zp_core_rt = zp
-        d_lines = c_total - zp_lines
-        d_files = c_files - zp_files
-        d_rt = core_rt - zp_core_rt
-        rt_delta_note = f" ({d_rt:+,} vs zero point)"
-        rt_delta_short = f" ({d_rt:+,})"
-        c_delta_note = f" · {d_lines:+,} lines, {d_files:+,} files vs zero point"
-    else:
-        rt_delta_note = ""
-        rt_delta_short = ""
-        c_delta_note = ""
-
     cert_short_names = ", ".join(m for _, m, _ in cert_phys) or "none"
     exc_sub = (
         f"temp Rust bridges · +{len(platform_only)} x86_64 guards"
@@ -1413,7 +1361,7 @@ def render(
             "↓ toward 0",
             "",
             "Core C runtime",
-            f"engine/gfx + host lines to retire{rt_delta_short}",
+            "engine/gfx + host lines to retire",
             "sec-core-c",
             "Remaining C lines in engine/gfx and engine/host (excluding tests, SPV headers, and C++ companion) targeted for Rust migration.",
         ),
@@ -1780,8 +1728,7 @@ footer {{ margin-top: 26px; padding-top: 10px; border-top: 1px solid var(--borde
 <p class="stamp"><a href="https://github.com/{REPO_SLUG}/tree/{BRANCH_NAME}">{e(BRANCH)}</a> @
 <a href="https://github.com/{REPO_SLUG}/commit/{e(full_rev)}"><code>{e(rev)}</code></a>
 (<time class="ts" datetime="{e(rev_iso)}" title="{e(rev_full)}">{e(rev_short)}</time>) ·
-generated {e(generated_short)} · checks every 15 min · zero point:
-<a href="https://github.com/{REPO_SLUG}/releases/tag/{e(ZERO_POINT)}"><code>{e(ZERO_POINT)}</code></a> ·
+generated {e(generated_short)} · checks every 15 min ·
 <button type="button" class="live-btn" id="live-toggle" aria-pressed="true" title="Poll meta.json every 60s while tab is visible">live: on</button></p>
 </header>
 <div class="since-bar" id="since-bar" hidden><span id="since-text"></span><button type="button" class="live-btn mark-btn" id="mark-read">Mark read</button></div>
@@ -1806,8 +1753,8 @@ generated {e(generated_short)} · checks every 15 min · zero point:
 <details class="fold-section" id="eng-details">
 <summary>Engineering &amp; CI guard details <span class="chip">machine</span></summary>
 <div class="fold-body">
-<div class="track" id="sec-core-c"><div class="trackhead"><strong>Core C runtime burn-down</strong><span class="muted">{core_rt:,} lines{e(rt_delta_note)}</span></div>
-<div class="track-body"><p class="muted"><code>engine/gfx</code> ({c_cats['gfx']:,}) + <code>engine/host</code> ({c_cats['host']:,}). Other C/C++: {c_cats['other']:,} companion/import/mods · {c_cats['tests']:,} tests · {c_cats['spv']:,} embedded SPV = {c_total:,} total (+{plat_total} platform lines{e(c_delta_note)}). Rust: {r_loc:,} lines across {r_crates} crates ({r_groups['runtime']:,} runtime/base · {r_groups['build']:,} build · {r_groups['tool']:,} tool/test).</p>
+<div class="track" id="sec-core-c"><div class="trackhead"><strong>Core C runtime burn-down</strong><span class="muted">{core_rt:,} lines</span></div>
+<div class="track-body"><p class="muted"><code>engine/gfx</code> ({c_cats['gfx']:,}) + <code>engine/host</code> ({c_cats['host']:,}). Other C/C++: {c_cats['other']:,} companion/import/mods · {c_cats['tests']:,} tests · {c_cats['spv']:,} embedded SPV = {c_total:,} total (+{plat_total} platform lines). Rust: {r_loc:,} lines across {r_crates} crates ({r_groups['runtime']:,} runtime/base · {r_groups['build']:,} build · {r_groups['tool']:,} tool/test).</p>
 <details><summary>Top {len(hotspots)} remaining C runtime hotspots</summary><ul>{hotspot_html}</ul></details></div></div>
 <div class="track" id="sec-knowledge"><div class="trackhead"><strong>Knowledge ledger (C driver fixes &amp; notes)</strong><span class="muted">{kl_resolved:,} / {kl_total:,} · {kl_pct}%</span></div>
 <div class="track-body">{bar(kl_pct)}<p class="muted">{kl_counts['test']} test · {kl_counts['corpus']} corpus · {kl_counts['quirk']} quirk · {kl_counts['obsolete']} obsolete · {kl_counts['open']:,} open across {kl_files} files in <code>peanuts-docs/development/core/ledger/</code>.</p></div></div>

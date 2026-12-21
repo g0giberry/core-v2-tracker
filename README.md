@@ -52,9 +52,8 @@ ledgers, the crate tree, and `git log`, and writes only the `--out` file.
 
 - **Every 15 minutes (`cron: "3,18,33,48 * * * *"`)**: checks `refs/heads/core-v2` and open PRs
   against `.last-rev`; only when something changed does it shallow-fetch `core-v2`
-  (`--shallow-since="14 days ago"`, plus the `pre-c-removal-2026-12-17` zero-point tag so the
-  **Total / Zero point / 7d / 24h / 6h** Progress Map time-window selector can diff historical
-  snapshots), run unit tests, regenerate `site/index.html` + `site/meta.json`, deploy to GitHub
+  (`--shallow-since="14 days ago"` so the **Total / 7d / 24h / 6h** Progress Map time-window
+  selector can diff historical snapshots), run unit tests, regenerate `site/index.html` + `site/meta.json`, deploy to GitHub
   Pages, and commit `.last-rev`. Public repos have unlimited Actions minutes, and skipping
   unchanged runs keeps Pages deploys at ≤4/hr (well under the 10/hr soft limit).
 - **Live browser refresh**: `site/index.html` polls `meta.json` every 60 seconds while the tab is
