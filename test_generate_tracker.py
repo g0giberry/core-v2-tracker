@@ -576,6 +576,270 @@ class TrackerTests(unittest.TestCase):
             self.assertEqual(wins["6h"]["kpis"]["core_rt"], -30)
             self.assertNotIn("Pass graph/bug", wins["6h"]["feat"]["changes"])
 
+    def test_load_prs_normalizes_rest_and_graphql_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            prs_file = Path(tmp) / "prs.json"
+            prs_file.write_text(
+                json.dumps(
+                    [
+                        {
+                            "number": 10,
+                            "title": "REST PR",
+                            "html_url": "https://example.com/10",
+                            "user": {"login": "alice"},
+                            "base": {"ref": "core-v2"},
+                            "head": {"sha": "deadbeef1234"},
+                            "draft": False,
+                            "created_at": "2026-12-18T10:00:00Z",
+                            "updated_at": "2026-12-18T12:00:00Z",
+                            "files_truncated": True,
+                            "files": [
+                                {"filename": "engine/gfx/vk_android/vka_tex.c", "status": "modified", "additions": 10, "deletions": 4},
+                                {"filename": "engine/gfx/vk_android/old.c", "status": "removed", "additions": 0, "deletions": 50},
+                            ],
+                        },
+                        {
+                            "number": 11,
+                            "title": "GraphQL PR",
+                            "html_url": "https://example.com/11",
+                            "user": {"login": "bob"},
+                            "base": {"ref": "core-v2"},
+                            "draft": False,
+                            "created_at": "2026-12-18T11:00:00Z",
+                            "updated_at": "2026-12-18T11:30:00Z",
+                            "files": [
+                                {"path": "crates/rt-new/Cargo.toml", "changeType": "ADDED", "additions": 8, "deletions": 0},
+                            ],
+                        },
+                        {
+                            "number": 12,
+                            "title": "No files PR",
+                            "html_url": "https://example.com/12",
+                            "user": {"login": "carol"},
+                            "base": {"ref": "core-v2"},
+                            "draft": False,
+                            "created_at": "2026-12-18T09:00:00Z",
+                            "updated_at": "2026-12-18T09:00:00Z",
+                        },
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            prs, h1 = gt.load_prs(prs_file)
+            assert prs is not None
+            by_num = {p["number"]: p for p in prs}
+            self.assertEqual(by_num[10]["file_count"], 2)
+            self.assertEqual(by_num[10]["additions"], 10)
+            self.assertEqual(by_num[10]["deletions"], 54)
+            self.assertTrue(by_num[10]["files_truncated"])
+            self.assertEqual(by_num[10]["head_sha"], "deadbeef1234")
+            self.assertEqual(by_num[11]["files"][0]["status"], "added")
+            self.assertEqual(by_num[11]["files"][0]["path"], "crates/rt-new/Cargo.toml")
+            self.assertEqual(by_num[12]["file_count"], 0)
+
+            # Changing head sha changes prs_hash
+            raw = json.loads(prs_file.read_text(encoding="utf-8"))
+            raw[0]["head"]["sha"] = "cafebabe5678"
+            prs_file.write_text(json.dumps(raw), encoding="utf-8")
+            _, h2 = gt.load_prs(prs_file)
+            self.assertNotEqual(h1, h2)
+
+    def test_map_prs_to_cells_and_glob_matching(self) -> None:
+        self.assertTrue(gt._glob_match("crates/rt-texture/src/format.rs", "crates/rt-texture/src/*.rs"))
+        self.assertFalse(gt._glob_match("crates/rt-texture/src/sub/format.rs", "crates/rt-texture/src/*.rs"))
+        self.assertTrue(gt._glob_match("crates/rt-texture/src/sub/format.rs", "crates/rt-texture/src/**/*.rs"))
+
+        feat_groups = [
+            {
+                "name": "Textures",
+                "cells": [
+                    {
+                        "id": "format",
+                        "check": {
+                            "kind": "symbol_wired",
+                            "impl_glob": "crates/rt-texture/src/*.rs",
+                            "impl_pattern": "pub fn ",
+                            "caller_glob": "engine/gfx/vk_android/*.c",
+                            "caller_pattern": "pn_tex_format_plan",
+                        },
+                    },
+                    {
+                        "id": "vka-tex",
+                        "check": {"kind": "c_retired", "paths": ["engine/gfx/vk_android/vka_tex.c"]},
+                    },
+                ],
+            },
+            {
+                "name": "Pass graph",
+                "cells": [
+                    {"id": "B1", "check": {"kind": "rg_rule", "rule": "PN_RG_RULE_B1_UB_BARRIER"}},
+                ],
+            },
+        ]
+        file_groups = gt.build_file_map(
+            layers={"rt-texture": "runtime", "rt-nvn": "backend"},
+            present_crates={"rt-texture"},
+            c_files_map={"engine/gfx/vk_android/vka_tex.c": 100, "engine/gfx/vk_android/vka_other.c": 50},
+            ceiling_exceptions=[],
+            fn_per_file={},
+            kl_per_file={},
+        )
+        prs = [
+            {
+                "number": 102,
+                "title": "Tex fix",
+                "html_url": "https://example.com/102",
+                "author": "g0giberry",
+                "base": "core-v2",
+                "draft": False,
+                "file_count": 3,
+                "files_truncated": False,
+                "additions": 20,
+                "deletions": 10,
+                "files": [
+                    {"path": "crates/rt-texture/src/format.rs", "status": "modified", "additions": 10, "deletions": 2},
+                    {"path": "crates/rt-texture/tests/format_tests.rs", "status": "modified", "additions": 5, "deletions": 0},
+                    {"path": "engine/gfx/vk_android/vka_other.c", "status": "removed", "additions": 5, "deletions": 8},
+                ],
+            },
+            {
+                "number": 103,
+                "title": "Add rt-nvn crate",
+                "html_url": "https://example.com/103",
+                "author": "alice",
+                "base": "core-v2",
+                "draft": False,
+                "file_count": 1,
+                "files_truncated": False,
+                "additions": 15,
+                "deletions": 0,
+                "files": [
+                    {"path": "crates/rt-nvn/Cargo.toml", "status": "added", "additions": 15, "deletions": 0},
+                ],
+            },
+            {
+                "number": 99,
+                "title": "Non-core-v2 PR",
+                "html_url": "https://example.com/99",
+                "author": "bob",
+                "base": "dev",
+                "draft": False,
+                "file_count": 1,
+                "files_truncated": False,
+                "additions": 50,
+                "deletions": 50,
+                "files": [
+                    {"path": "engine/gfx/vk_android/vka_tex.c", "status": "modified", "additions": 50, "deletions": 50},
+                ],
+            },
+        ]
+        mapped = gt.map_prs_to_cells(prs, feat_groups, file_groups)
+        self.assertEqual(mapped["core_prs"], [102, 103])
+        # Feature map matches impl_glob (ignoring caller_glob) and ignores tests
+        self.assertIn("Textures/format", mapped["feat"])
+        self.assertEqual(mapped["feat"]["Textures/format"][0]["files"], ["crates/rt-texture/src/format.rs"])
+        # Non-core-v2 PR #99 excluded
+        self.assertNotIn("Textures/vka-tex", mapped["feat"])
+        self.assertNotIn("Vulkan replay (vk_android)/vka_tex.c", mapped["files"])
+        # File map detects retired C file and added crate
+        other_hit = mapped["files"]["Vulkan replay (vk_android)/vka_other.c"][0]
+        self.assertTrue(other_hit["retires"])
+        nvn_hit = mapped["files"]["Rust crates (LAYERS)/rt-nvn"][0]
+        self.assertTrue(nvn_hit["adds_crate"])
+        # PR #102 also matches rt-texture crate in file map
+        self.assertIn("Rust crates (LAYERS)/rt-texture", mapped["files"])
+
+    def test_release_tag_window_and_pr_overlay_render(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            out = Path(tmp) / "out" / "index.html"
+            prog = Path(tmp) / "progress.toml"
+            prog.write_text(
+                '[[group]]\nname = "Textures"\ncells = [\n'
+                '  { id = "vka-tex", desc = "Retire vka_tex.c", check = { kind = "c_retired", paths = ["engine/gfx/vk_android/vka_tex.c"] } },\n'
+                "]\n",
+                encoding="utf-8",
+            )
+            (repo / "scripts").mkdir(parents=True)
+            (repo / "engine" / "gfx" / "vk_android").mkdir(parents=True)
+            (repo / "crates" / "rt-texture" / "src").mkdir(parents=True)
+            (repo / "crates" / "rt-texture" / "Cargo.toml").write_text("[package]\nname='rt-texture'\n", encoding="utf-8")
+            (repo / "crates" / "rt-texture" / "src" / "lib.rs").write_text("pub fn t() {}\n", encoding="utf-8")
+            (repo / "scripts" / "check_crate_layers.py").write_text('LAYERS = {"rt-texture": "runtime"}\n', encoding="utf-8")
+            (repo / "scripts" / "c_subsystem_baseline.json").write_text(
+                json.dumps({"files": {"engine/gfx/vk_android/vka_tex.c": 300}}), encoding="utf-8"
+            )
+            (repo / "engine" / "gfx" / "vk_android" / "vka_tex.c").write_text("void t() {}\n", encoding="utf-8")
+
+            init_git_repo(repo)
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "v0.1.5 base"], check=True)
+            subprocess.run(["git", "-C", str(repo), "tag", "-a", "core-0.1.5", "-m", "release 0.1.5"], check=True)
+            subprocess.run(["git", "-C", str(repo), "tag", "core-0.1.4"], check=True)
+
+            # Advance HEAD after core-0.1.5
+            (repo / "scripts" / "c_subsystem_baseline.json").write_text(
+                json.dumps({"files": {"engine/gfx/vk_android/vka_tex.c": 220}}), encoding="utf-8"
+            )
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "shrink vka_tex"], check=True)
+
+            rel = gt.resolve_latest_release_tag(repo)
+            self.assertIsNotNone(rel)
+            assert rel is not None
+            self.assertEqual(rel[0], "core-0.1.5")
+            self.assertEqual(rel[2], 1)
+
+            prs_file = Path(tmp) / "prs.json"
+            prs_file.write_text(
+                json.dumps(
+                    [
+                        {
+                            "number": 102,
+                            "title": "Tex <xss>",
+                            "html_url": "https://github.com/davdxpx/peanuts-native/pull/102",
+                            "user": {"login": "g0giberry"},
+                            "base": {"ref": "core-v2"},
+                            "draft": False,
+                            "created_at": "2026-12-20T10:00:00Z",
+                            "updated_at": "2026-12-20T12:00:00Z",
+                            "files": [
+                                {"filename": "engine/gfx/vk_android/vka_tex.c", "status": "modified", "additions": 11, "deletions": 16},
+                                {"filename": "engine/gfx/vk_android/<evil>.c", "status": "added", "additions": 5, "deletions": 0},
+                            ],
+                        }
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            tracks = {"done": {"text": "done"}, "track": [], "highlight": [], "open_work": []}
+            gt.render(repo, tracks, out, prs_path=prs_file, progress_path=prog)
+            html_out = out.read_text(encoding="utf-8")
+
+            self.assertIn("Since core-0.1.5", html_out)
+            self.assertIn("In PRs (1)", html_out)
+            self.assertIn("Show on map", html_out)
+            self.assertIn("Affected files (2)", html_out)
+            self.assertIn("has-pr", html_out)
+            self.assertIn('data-prs="102"', html_out)
+            self.assertIn("engine/gfx/vk_android/&lt;evil&gt;.c", html_out)
+            self.assertNotIn("<evil>.c", html_out.split('<script id="pmap-prs-data"', 1)[0])
+
+            win_payload = json.loads(
+                html_out.split('<script id="pmap-windows-data" type="application/json">', 1)[1].split("</script>", 1)[0]
+            )
+            self.assertTrue(win_payload["windows"]["release"]["available"])
+            self.assertEqual(win_payload["windows"]["release"]["tag"], "core-0.1.5")
+            self.assertEqual(win_payload["windows"]["release"]["commits"], 1)
+            self.assertEqual(win_payload["windows"]["release"]["kpis"]["core_rt"], -80)
+
+            pr_payload = json.loads(
+                html_out.split('<script id="pmap-prs-data" type="application/json">', 1)[1].split("</script>", 1)[0]
+            )
+            self.assertEqual(pr_payload["core_prs"], [102])
+            self.assertIn("Textures/vka-tex", pr_payload["feat"])
+            self.assertIn("Vulkan replay (vk_android)/vka_tex.c", pr_payload["files"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -120,7 +120,14 @@ def c_budget(
     platform_only: list[tuple[str, int, int, str]] = []
     breakdown = {"gfx": 0, "host": 0, "other": 0, "tests": 0, "spv": 0}
     files_map: dict[str, int] = {}
-    for path, value in data["files"].items():
+    raw_files = data.get("files", {})
+    if isinstance(raw_files, list):
+        for path in raw_files:
+            ps = str(path)
+            count += 1
+            files_map[ps] = 0
+        return 0, count, 0, [], [], breakdown, files_map
+    for path, value in raw_files.items():
         if isinstance(value, dict):
             ceiling = int(value["ceiling"])
             exc = str(value.get("exception", "")).strip()
@@ -378,6 +385,35 @@ def commits(repo: Path, n: int = 12) -> list[tuple[str, str, str, str]]:
     return rows
 
 
+def _normalize_pr_files(raw_files: object) -> tuple[list[dict], int, int]:
+    """Normalize REST or GraphQL PR file entries to [{path, status, additions, deletions}]."""
+    if not isinstance(raw_files, list):
+        return [], 0, 0
+    files: list[dict] = []
+    tot_add = 0
+    tot_del = 0
+    for entry in raw_files:
+        if not isinstance(entry, dict):
+            continue
+        path = str(entry.get("filename") or entry.get("path") or "").strip()
+        if not path:
+            continue
+        status = str(entry.get("status") or entry.get("changeType") or "modified").strip().lower()
+        additions = int(entry.get("additions") or 0)
+        deletions = int(entry.get("deletions") or 0)
+        tot_add += additions
+        tot_del += deletions
+        files.append(
+            {
+                "path": path,
+                "status": status,
+                "additions": additions,
+                "deletions": deletions,
+            }
+        )
+    return files, tot_add, tot_del
+
+
 def load_prs(prs_path: Path | None) -> tuple[list[dict] | None, str]:
     """Return (normalized_pr_list_or_None, prs_hash). None means --prs was not provided."""
     if prs_path is None or not prs_path.is_file():
@@ -387,6 +423,9 @@ def load_prs(prs_path: Path | None) -> tuple[list[dict] | None, str]:
     for item in raw:
         created_iso, created_short, created_full = to_utc_iso(str(item["created_at"]))
         updated_iso, updated_short, updated_full = to_utc_iso(str(item["updated_at"]))
+        files, tot_add, tot_del = _normalize_pr_files(item.get("files"))
+        head_obj = item.get("head")
+        head_sha = str(head_obj.get("sha", "")).strip() if isinstance(head_obj, dict) else ""
         prs.append(
             {
                 "number": int(item["number"]),
@@ -395,24 +434,268 @@ def load_prs(prs_path: Path | None) -> tuple[list[dict] | None, str]:
                 "author": str((item.get("user") or {}).get("login", "")),
                 "base": str((item.get("base") or {}).get("ref", "")),
                 "draft": bool(item.get("draft", False)),
+                "head_sha": head_sha,
                 "created_iso": created_iso,
                 "created_short": created_short,
                 "created_full": created_full,
                 "updated_iso": updated_iso,
                 "updated_short": updated_short,
                 "updated_full": updated_full,
+                "files": files,
+                "file_count": len(files),
+                "files_truncated": bool(item.get("files_truncated", False)),
+                "additions": tot_add,
+                "deletions": tot_del,
             }
         )
     prs.sort(key=lambda p: p["updated_iso"], reverse=True)
+    digest_items = []
+    for p in prs:
+        row = [p["number"], p["updated_iso"], p["title"], p["draft"]]
+        if p["head_sha"]:
+            row.append(p["head_sha"])
+        digest_items.append(row)
     digest_src = json.dumps(
-        sorted(
-            [[p["number"], p["updated_iso"], p["title"], p["draft"]] for p in prs],
-            key=lambda x: x[0],
-        ),
+        sorted(digest_items, key=lambda x: x[0]),
         separators=(",", ":"),
     ).encode("utf-8")
     prs_hash = hashlib.sha256(digest_src).hexdigest()[:12]
     return prs, prs_hash
+
+
+def _is_test_path(rel: str) -> bool:
+    return (
+        "/tests/" in rel
+        or "/test/" in rel
+        or rel.endswith(("_test.c", "_test.cpp", "_tests.rs", "JvmTest.java"))
+    )
+
+
+def _glob_to_regex(pattern: str) -> re.Pattern[str]:
+    """Convert a Path.glob-style pattern (*, **) to a compiled regex."""
+    out: list[str] = ["^"]
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "*":
+            if i + 1 < n and pattern[i + 1] == "*":
+                if i + 2 < n and pattern[i + 2] == "/":
+                    out.append("(?:.*/)?")
+                    i += 3
+                else:
+                    out.append(".*")
+                    i += 2
+            else:
+                out.append("[^/]*")
+                i += 1
+        elif ch == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(ch))
+            i += 1
+    out.append("$")
+    return re.compile("".join(out))
+
+
+def _glob_match(rel_path: str, pattern: str) -> bool:
+    return bool(_glob_to_regex(pattern).match(rel_path))
+
+
+def _cell_match_spec(cell: dict) -> tuple[set[str], list[str], list[str]]:
+    """Return (exact_paths, globs, crate_prefixes) for a Feature Map cell's check table."""
+    check = cell.get("check")
+    if not isinstance(check, dict):
+        return set(), [], []
+    kind = str(check.get("kind", "")).strip()
+    exact: set[str] = set()
+    globs: list[str] = []
+    prefixes: list[str] = []
+
+    if kind == "rg_rule":
+        exact.add("crates/rt-rendergraph/src/abi.rs")
+    elif kind == "rust_default":
+        rel = str(check.get("file", "")).strip()
+        if rel:
+            exact.add(rel)
+    elif kind == "c_retired":
+        for p in check.get("paths", []):
+            exact.add(str(p).strip())
+    elif kind == "path_exists":
+        for key in ("paths", "absent_paths", "absent_c"):
+            for p in check.get(key, []):
+                ps = str(p).strip()
+                if not ps:
+                    continue
+                exact.add(ps)
+                parts = ps.split("/")
+                if len(parts) == 3 and parts[0] == "crates" and parts[2] == "Cargo.toml":
+                    prefixes.append(f"crates/{parts[1]}/")
+    elif kind == "env_switch":
+        ig = str(check.get("impl_glob", "")).strip()
+        if ig:
+            globs.append(ig)
+    elif kind == "symbol_wired":
+        ig = str(check.get("impl_glob", "")).strip()
+        if ig:
+            globs.append(ig)
+        for key in ("absent_c", "absent_paths"):
+            for p in check.get(key, []):
+                ps = str(p).strip()
+                if ps:
+                    exact.add(ps)
+    return exact, globs, prefixes
+
+
+def _agg_pr_status(statuses: list[str]) -> str:
+    if not statuses:
+        return "modified"
+    uniq = set(statuses)
+    if len(uniq) == 1:
+        return next(iter(uniq))
+    if "removed" in uniq:
+        return "removed"
+    if "added" in uniq:
+        return "added"
+    return "modified"
+
+
+def _group_pr_files(files: list[dict]) -> list[tuple[str, list[dict]]]:
+    """Group PR files into Core C runtime, Rust crates, and Other."""
+    core_c: list[dict] = []
+    rust: list[dict] = []
+    other: list[dict] = []
+    for f in files:
+        p = str(f.get("path", ""))
+        if classify_c_path(p) in ("gfx", "host"):
+            core_c.append(f)
+        elif p.startswith("crates/"):
+            rust.append(f)
+        else:
+            other.append(f)
+    groups: list[tuple[str, list[dict]]] = []
+    if core_c:
+        groups.append(("Core C runtime", core_c))
+    if rust:
+        groups.append(("Rust crates", rust))
+    if other:
+        groups.append(("Other", other))
+    return groups
+
+
+def map_prs_to_cells(
+    prs: list[dict] | None,
+    feat_groups: list[dict],
+    file_groups: list[dict],
+) -> dict:
+    """Map open PRs targeting core-v2 onto Feature Map and C -> Rust file cells."""
+    result: dict = {"core_prs": [], "prs": {}, "feat": {}, "files": {}}
+    if not prs:
+        return result
+
+    core_prs = [p for p in prs if p.get("base", "") in ("", BRANCH_NAME)]
+    for p in core_prs:
+        num = int(p["number"])
+        result["core_prs"].append(num)
+        result["prs"][str(num)] = {
+            "number": num,
+            "title": str(p.get("title", "")),
+            "url": str(p.get("html_url", "")) or f"https://github.com/{REPO_SLUG}/pull/{num}",
+            "author": str(p.get("author", "")),
+            "draft": bool(p.get("draft", False)),
+            "file_count": int(p.get("file_count", 0)),
+            "files_truncated": bool(p.get("files_truncated", False)),
+            "additions": int(p.get("additions", 0)),
+            "deletions": int(p.get("deletions", 0)),
+            "feat_cells": [],
+            "file_cells": [],
+        }
+
+    # Feature map matches
+    for g in feat_groups:
+        gname = str(g.get("name", ""))
+        for cell in g.get("cells", []):
+            cid = str(cell.get("id", "?"))
+            cell_key = f"{gname}/{cid}"
+            exact, globs, prefixes = _cell_match_spec(cell)
+            if not (exact or globs or prefixes):
+                continue
+            hits: list[dict] = []
+            for p in core_prs:
+                pfiles = p.get("files") or []
+                matched_files: list[dict] = []
+                for f in pfiles:
+                    fp = f["path"]
+                    if fp in exact:
+                        matched_files.append(f)
+                        continue
+                    if any(fp.startswith(pref) for pref in prefixes):
+                        matched_files.append(f)
+                        continue
+                    if globs and not _is_test_path(fp) and any(_glob_match(fp, pat) for pat in globs):
+                        matched_files.append(f)
+                if matched_files:
+                    num = int(p["number"])
+                    hits.append(
+                        {
+                            "pr": num,
+                            "additions": sum(f["additions"] for f in matched_files),
+                            "deletions": sum(f["deletions"] for f in matched_files),
+                            "files": [f["path"] for f in matched_files],
+                            "status": _agg_pr_status([f["status"] for f in matched_files]),
+                        }
+                    )
+                    result["prs"][str(num)]["feat_cells"].append(cell_key)
+            if hits:
+                result["feat"][cell_key] = hits
+
+    # File map matches
+    for g in file_groups:
+        gname = str(g.get("name", ""))
+        for cell in g.get("cells", []):
+            cid = str(cell.get("id", "?"))
+            cell_key = f"{gname}/{cid}"
+            crate_name = cell.get("crate")
+            rel_path = cell.get("rel_path")
+            hits = []
+            for p in core_prs:
+                pfiles = p.get("files") or []
+                matched_files = []
+                retires = False
+                adds_crate = False
+                if crate_name:
+                    pref = f"crates/{crate_name}/"
+                    cargo_path = f"{pref}Cargo.toml"
+                    for f in pfiles:
+                        if f["path"].startswith(pref):
+                            matched_files.append(f)
+                            if f["path"] == cargo_path and f["status"] == "added":
+                                adds_crate = True
+                elif rel_path:
+                    for f in pfiles:
+                        if f["path"] == rel_path:
+                            matched_files.append(f)
+                            if f["status"] == "removed":
+                                retires = True
+                if matched_files:
+                    num = int(p["number"])
+                    hits.append(
+                        {
+                            "pr": num,
+                            "additions": sum(f["additions"] for f in matched_files),
+                            "deletions": sum(f["deletions"] for f in matched_files),
+                            "files": [f["path"] for f in matched_files],
+                            "status": _agg_pr_status([f["status"] for f in matched_files]),
+                            "retires": retires,
+                            "adds_crate": adds_crate,
+                        }
+                    )
+                    result["prs"][str(num)]["file_cells"].append(cell_key)
+            if hits:
+                result["files"][cell_key] = hits
+
+    return result
 
 
 _RG_CONST_RE = re.compile(r"pub\s+const\s+(PN_RG_RULE_[A-Z0-9_]+)\s*:\s*u32\s*=\s*([^;]+);")
@@ -845,6 +1128,7 @@ def build_file_map(
         crate_cells.append(
             {
                 "id": name,
+                "crate": name,
                 "state": "done" if in_repo else "open",
                 "desc": f"crates/{name} ({layers[name]} layer) — {'present in workspace' if in_repo else 'planned, not yet created'}",
             }
@@ -881,7 +1165,7 @@ def build_file_map(
             else:
                 st = "open"
                 detail = f"{c_files_map[p]:,} lines" + (f" · ledger {kl_done}/{kl_t}" if kl_t else "")
-            cells.append({"id": Path(p).name, "state": st, "desc": f"{p} — {detail}"})
+            cells.append({"id": Path(p).name, "rel_path": p, "state": st, "desc": f"{p} — {detail}"})
         cells.sort(key=lambda c: (state_order[c["state"]], c["id"]))
         return {"name": label, "cells": cells}
 
@@ -893,6 +1177,79 @@ def build_file_map(
         c_group("Import & pack_worker", ("engine/peanuts/import/", "engine/peanuts/pack_worker/")),
     ]
     return [g for g in groups if g["cells"]]
+
+
+def resolve_latest_release_tag(repo: Path) -> tuple[str, str, int | None] | None:
+    """Return (tag_name, commit_sha, commits_since_or_None) for the highest core-* tag."""
+    r = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "for-each-ref",
+            "--sort=-v:refname",
+            "--format=%(refname:short)",
+            "refs/tags/core-*",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if r.returncode != 0:
+        return None
+    tags = [line.strip() for line in r.stdout.splitlines() if line.strip()]
+    if not tags:
+        return None
+    tag_name = tags[0]
+    rev_r = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", f"{tag_name}^{{commit}}"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if rev_r.returncode != 0:
+        return None
+    commit = rev_r.stdout.strip()
+    if not commit:
+        return None
+
+    anc_r = subprocess.run(
+        ["git", "-C", str(repo), "merge-base", "--is-ancestor", commit, "HEAD"],
+        capture_output=True,
+    )
+    if anc_r.returncode != 0:
+        return (tag_name, commit, None)
+
+    cnt_r = subprocess.run(
+        ["git", "-C", str(repo), "rev-list", "--first-parent", "--count", f"{commit}..HEAD"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    commits_n = int(cnt_r.stdout.strip()) if cnt_r.returncode == 0 and cnt_r.stdout.strip().isdigit() else 0
+    if commits_n == 0:
+        head_r = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        head_rev = head_r.stdout.strip() if head_r.returncode == 0 else ""
+        if head_rev and head_rev != commit:
+            all_cnt_r = subprocess.run(
+                ["git", "-C", str(repo), "rev-list", "--count", f"{commit}..HEAD"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            if all_cnt_r.returncode == 0 and all_cnt_r.stdout.strip().isdigit():
+                commits_n = int(all_cnt_r.stdout.strip())
+    return (tag_name, commit, commits_n)
 
 
 def resolve_window_rev(repo: Path, seconds: int, now_ts: int) -> tuple[str | None, int]:
@@ -976,13 +1333,13 @@ def _flatten_groups(groups: list[dict], skip_manual: bool = False) -> tuple[dict
 
 def eval_snapshot_state(snap_dir: Path, progress_path: Path | None) -> dict:
     """Evaluate Feature Map, File Map, and KPI counts on a snapshot directory."""
-    _, _, _, ceiling_exceptions, _, c_cats, c_files_map = c_budget(snap_dir)
+    c_total, _, _, ceiling_exceptions, _, c_cats, c_files_map = c_budget(snap_dir)
     moved, gone, _, _, fn_per_file = function_ledger(snap_dir)
     kl_counts, _, kl_per_file = knowledge_ledger(snap_dir)
     has_baseline = (snap_dir / "scripts" / "c_subsystem_baseline.json").is_file()
+    has_ceilings = has_baseline and c_total > 0
     probe_ctx = ProbeContext(snap_dir, c_files_map, fn_per_file)
     feat_groups, _, _, _, _ = load_progress(snap_dir, progress_path, ctx=probe_ctx)
-    feat_cells, feat_gscores, feat_score, feat_total = _flatten_groups(feat_groups, skip_manual=True)
 
     has_layers = (snap_dir / "scripts" / "check_crate_layers.py").is_file()
     if has_layers:
@@ -992,6 +1349,7 @@ def eval_snapshot_state(snap_dir: Path, progress_path: Path | None) -> dict:
     else:
         file_cells, file_gscores, file_score, file_total = {}, {}, 0.0, 0
 
+    feat_cells, feat_gscores, feat_score, feat_total = _flatten_groups(feat_groups, skip_manual=True)
     return {
         "feat_cells": feat_cells,
         "feat_gscores": feat_gscores,
@@ -1002,7 +1360,7 @@ def eval_snapshot_state(snap_dir: Path, progress_path: Path | None) -> dict:
         "file_score": file_score,
         "file_total": file_total,
         "has_layers": has_layers,
-        "core_rt": (c_cats["gfx"] + c_cats["host"]) if has_baseline else None,
+        "core_rt": (c_cats["gfx"] + c_cats["host"]) if has_ceilings else None,
         "kl_resolved": kl_counts["test"] + kl_counts["corpus"] + kl_counts["quirk"] + kl_counts["obsolete"],
         "fn_accounted": moved + gone,
     }
@@ -1065,6 +1423,12 @@ def compute_time_windows(
         if rev and rev != cur_rev:
             unique_revs.add(rev)
 
+    rel_info = resolve_latest_release_tag(repo)
+    if rel_info is not None:
+        _tag_name, tag_rev, _tag_cnt = rel_info
+        if tag_rev and tag_rev != cur_rev:
+            unique_revs.add(tag_rev)
+
     snap_states: dict[str, dict] = {cur_rev: cur_state}
     if unique_revs:
         with tempfile.TemporaryDirectory() as td:
@@ -1074,20 +1438,7 @@ def compute_time_windows(
                 if extract_snapshot(repo, rev, dest):
                     snap_states[rev] = eval_snapshot_state(dest, progress_path)
 
-    windows: dict[str, dict] = {}
-    for key, _label, _secs in TIME_WINDOWS:
-        rev, cnt = resolved[key]
-        if not rev or rev not in snap_states:
-            windows[key] = {
-                "label": WINDOW_LABELS[key],
-                "available": False,
-                "base_rev": "",
-                "commits": 0,
-                "feat": {"available": False, "delta_score": 0.0, "delta_pct": 0, "changes": {}, "group_deltas": {}},
-                "files": {"available": False, "delta_score": 0.0, "delta_pct": 0, "changes": {}, "group_deltas": {}},
-                "kpis": {"core_rt": None, "kl_resolved": 0, "fn_accounted": 0},
-            }
-            continue
+    def _window_entry(label: str, rev: str, cnt: int | None, **extra: object) -> dict:
         base = snap_states[rev]
         feat_diff = _build_map_diff(
             cur_state["feat_cells"],
@@ -1116,8 +1467,8 @@ def compute_time_windows(
             if cur_state["core_rt"] is not None and base["core_rt"] is not None
             else None
         )
-        windows[key] = {
-            "label": WINDOW_LABELS[key],
+        entry: dict = {
+            "label": label,
             "available": True,
             "base_rev": rev[:10],
             "commits": cnt,
@@ -1129,14 +1480,48 @@ def compute_time_windows(
                 "fn_accounted": cur_state["fn_accounted"] - base["fn_accounted"],
             },
         }
+        entry.update(extra)
+        return entry
+
+    windows: dict[str, dict] = {}
+    if rel_info is not None:
+        tag_name, tag_rev, tag_cnt = rel_info
+        if tag_rev in snap_states:
+            windows["release"] = _window_entry(
+                f"since {tag_name}",
+                tag_rev,
+                tag_cnt,
+                short_label=f"Since {tag_name}",
+                tag=tag_name,
+            )
+
+    for key, _label, _secs in TIME_WINDOWS:
+        rev, cnt = resolved[key]
+        if not rev or rev not in snap_states:
+            windows[key] = {
+                "label": WINDOW_LABELS[key],
+                "available": False,
+                "base_rev": "",
+                "commits": 0,
+                "feat": {"available": False, "delta_score": 0.0, "delta_pct": 0, "changes": {}, "group_deltas": {}},
+                "files": {"available": False, "delta_score": 0.0, "delta_pct": 0, "changes": {}, "group_deltas": {}},
+                "kpis": {"core_rt": None, "kl_resolved": 0, "fn_accounted": 0},
+            }
+            continue
+        windows[key] = _window_entry(WINDOW_LABELS[key], rev, cnt)
     return windows
 
 
-def render_pmap_groups(groups: list[dict], e) -> tuple[str, float, int, int]:
+def render_pmap_groups(
+    groups: list[dict],
+    e,
+    pr_cell_map: dict[str, list[dict]] | None = None,
+) -> tuple[str, float, int, int]:
     """Render progress map group HTML and return (html, total_score, total_cells, total_pct)."""
     parts = []
     tot_score = 0.0
     tot_cells = 0
+    pr_map = pr_cell_map or {}
     for g in groups:
         gname = str(g.get("name", ""))
         cells = g.get("cells", [])
@@ -1158,12 +1543,17 @@ def render_pmap_groups(groups: list[dict], e) -> tuple[str, float, int, int]:
                 desc = f"{desc} · verified: {evidence}"
             elif source == "manual":
                 desc = f"{desc} · manual"
-            tip = f"{cid} [{st_lbl}] — {desc}"
+            pr_hits = pr_map.get(cell_key, [])
+            pr_nums = [str(h["pr"]) for h in pr_hits]
+            pr_cls = " has-pr" if pr_nums else ""
+            pr_attr = f' data-prs="{e(",".join(pr_nums))}"' if pr_nums else ""
+            pr_tip = f" · in open PR #{', #'.join(pr_nums)}" if pr_nums else ""
+            tip = f"{cid} [{st_lbl}] — {desc}{pr_tip}"
             cell_btns.append(
-                f'<button type="button" class="pmap-cell cell-{st}" '
+                f'<button type="button" class="pmap-cell cell-{st}{pr_cls}" '
                 f'data-cell-key="{e(cell_key)}" data-group="{e(gname)}" '
-                f'data-label="{e(cid)}" data-state="{e(st_lbl)}" data-desc="{e(desc)}" '
-                f'title="{e(tip)}">{e(cid)}</button>'
+                f'data-label="{e(cid)}" data-state="{e(st_lbl)}" data-desc="{e(desc)}"'
+                f'{pr_attr} title="{e(tip)}">{e(cid)}</button>'
             )
         parts.append(
             f'<div class="pmap-group" data-group-name="{e(gname)}">'
@@ -1238,8 +1628,9 @@ def render(
         repo, progress_path, ctx=probe_ctx
     )
     file_groups = build_file_map(layers, present, c_files_map, ceiling_exceptions, fn_per_file, kl_per_file)
-    feat_html, feat_score, feat_total, feat_pct = render_pmap_groups(feat_groups, e)
-    file_html, file_score, file_total, file_pct = render_pmap_groups(file_groups, e)
+    pr_map_data = map_prs_to_cells(prs, feat_groups, file_groups)
+    feat_html, feat_score, feat_total, feat_pct = render_pmap_groups(feat_groups, e, pr_cell_map=pr_map_data["feat"])
+    file_html, file_score, file_total, file_pct = render_pmap_groups(file_groups, e, pr_cell_map=pr_map_data["files"])
     full_rev = git(repo, "rev-parse", "HEAD").strip()
     rev = full_rev[:10]
     if prog_repo_rel or (feat_machine > 0 and feat_manual == 0):
@@ -1451,23 +1842,90 @@ def render(
         if prs:
             pr_items = []
             for p in prs:
+                num = p["number"]
                 badges = []
                 if p["draft"]:
                     badges.append('<span class="chip">draft</span>')
                 if p["base"] and p["base"] != BRANCH_NAME:
                     badges.append(f'<span class="chip">base: {e(p["base"])}</span>')
+                pfiles = p.get("files") or []
+                f_count = int(p.get("file_count", len(pfiles)))
+                f_trunc = bool(p.get("files_truncated", False))
+                p_add = int(p.get("additions", 0))
+                p_del = int(p.get("deletions", 0))
+                if f_count > 0:
+                    plus_s = "+" if f_trunc else ""
+                    f_lbl = f"{f_count}{plus_s} file" + ("" if f_count == 1 and not f_trunc else "s")
+                    badges.append(
+                        f'<span class="chip pr-stat">{e(f_lbl)} · '
+                        f'<span class="stat-add">+{p_add}</span>/<span class="stat-del">-{p_del}</span></span>'
+                    )
                 badge_html = " ".join(badges)
-                pr_url = p["html_url"] or f"https://github.com/{REPO_SLUG}/pull/{p['number']}"
+                pr_url = p["html_url"] or f"https://github.com/{REPO_SLUG}/pull/{num}"
+
+                pr_entry = pr_map_data["prs"].get(str(num))
+                map_row_html = ""
+                if pr_entry:
+                    touched_file_keys = pr_entry["file_cells"]
+                    touched_feat_keys = pr_entry["feat_cells"]
+                    if touched_file_keys or touched_feat_keys:
+                        chip_labels = [k.split("/", 1)[1] for k in touched_file_keys]
+                        if not chip_labels:
+                            chip_labels = [k.split("/", 1)[1] for k in touched_feat_keys]
+                        shown = chip_labels[:6]
+                        more = len(chip_labels) - len(shown)
+                        target_chips = "".join(f'<span class="pr-target-chip"><code>{e(lbl)}</code></span>' for lbl in shown)
+                        if more > 0:
+                            target_chips += f'<span class="muted pr-more">+{more} more</span>'
+                        map_row_html = (
+                            f'<div class="pr-map-row">'
+                            f'<button type="button" class="live-btn mark-btn pr-focus-btn" data-focus-pr="{num}">Show on map</button>'
+                            f'{target_chips}'
+                            f'</div>'
+                        )
+
+                files_html = ""
+                if pfiles:
+                    grouped_files = _group_pr_files(pfiles)
+                    grp_parts = []
+                    for glabel, glist in grouped_files:
+                        lis = []
+                        for f in glist:
+                            st = str(f.get("status", "modified")).lower()
+                            st_ch = {"added": "A", "removed": "D", "renamed": "R", "modified": "M"}.get(st, "M")
+                            lis.append(
+                                f'<li><span class="pr-fst pr-fst-{e(st_ch)}" title="{e(st)}">{e(st_ch)}</span> '
+                                f'<code>{e(f["path"])}</code> '
+                                f'<span class="muted pr-fstat"><span class="stat-add">+{int(f["additions"])}</span>/'
+                                f'<span class="stat-del">-{int(f["deletions"])}</span></span></li>'
+                            )
+                        grp_parts.append(
+                            f'<div class="pr-fgroup"><div class="pr-fghead">{e(glabel)} '
+                            f'<span class="muted">({len(glist)})</span></div>'
+                            f'<ul class="pr-file-list">{"".join(lis)}</ul></div>'
+                        )
+                    trunc_note = (
+                        '<p class="muted pr-trunc">Showing first 300 files (GitHub API cap).</p>'
+                        if f_trunc
+                        else ""
+                    )
+                    sum_lbl = f"Affected files ({f_count}{'+' if f_trunc else ''})"
+                    files_html = (
+                        f'<details class="pr-files"><summary>{e(sum_lbl)}</summary>'
+                        f'{"".join(grp_parts)}{trunc_note}</details>'
+                    )
+
                 pr_items.append(
-                    f'<li class="feed-item" data-pr="{p["number"]}" data-pr-updated="{e(p["updated_iso"])}">'
+                    f'<li class="feed-item" data-pr="{num}" data-pr-updated="{e(p["updated_iso"])}">'
                     f'<div class="feed-meta">'
-                    f'<a href="{e(pr_url)}"><code>#{p["number"]}</code></a>'
+                    f'<a href="{e(pr_url)}"><code>#{num}</code></a>'
                     f'<span>{e(p["author"])}</span>'
                     f'{badge_html}'
                     f'<time class="ts" data-prefix="updated " datetime="{e(p["updated_iso"])}" '
                     f'title="Opened {e(p["created_full"])} · Updated {e(p["updated_full"])}">'
                     f'updated {e(p["updated_short"])}</time>'
-                    f'</div><div class="feed-title">{e(p["title"])}</div></li>'
+                    f'</div><div class="feed-title">{e(p["title"])}</div>'
+                    f'{map_row_html}{files_html}</li>'
                 )
             pr_body = f'<ul class="feed">{chr(10).join(pr_items)}</ul>'
         else:
@@ -1520,6 +1978,14 @@ def render(
     fn_chip = '<span class="chip warn-chip">action needed</span>' if open_ > 0 else '<span class="chip">0 open</span>'
 
     win_btns = ['<button type="button" class="pmap-win active" data-win="total" aria-pressed="true">Total</button>']
+    rel_win = time_windows.get("release")
+    if rel_win and rel_win.get("available"):
+        rel_lbl = str(rel_win.get("short_label") or f"Since {rel_win.get('tag', 'release')}")
+        rel_tip = f"Changes landed on {BRANCH_NAME} since tag {rel_win.get('tag', '')} (not yet in that APK build)"
+        win_btns.append(
+            f'<button type="button" class="pmap-win" data-win="release" aria-pressed="false" '
+            f'title="{e(rel_tip)}">{e(rel_lbl)}</button>'
+        )
     for wkey, wlabel, _ in TIME_WINDOWS:
         avail = bool(time_windows.get(wkey, {}).get("available"))
         if avail:
@@ -1530,6 +1996,23 @@ def render(
             win_btns.append(
                 f'<button type="button" class="pmap-win" data-win="{e(wkey)}" aria-pressed="false" '
                 f'disabled title="Not enough git history">{e(wlabel)}</button>'
+            )
+
+    prs_map_json = json.dumps(pr_map_data, separators=(",", ":")).replace("</", "<\\/")
+    core_pr_count = len(pr_map_data["core_prs"])
+    pr_touch_count = len(pr_map_data["feat"]) + len(pr_map_data["files"])
+    if core_pr_count > 0:
+        if pr_touch_count > 0:
+            win_btns.append(
+                f'<button type="button" class="pmap-win pmap-win-pr" data-win="prs" aria-pressed="false" '
+                f'title="Highlight cells touched by open PRs targeting {e(BRANCH_NAME)}">'
+                f'In PRs ({core_pr_count})</button>'
+            )
+        else:
+            win_btns.append(
+                f'<button type="button" class="pmap-win pmap-win-pr" data-win="prs" aria-pressed="false" '
+                f'disabled title="Open PRs do not touch any mapped cells">'
+                f'In PRs (0)</button>'
             )
 
     pmap_section_html = (
@@ -1559,9 +2042,11 @@ def render(
         f'<span><i class="sw cell-built"></i> built, not default</span>'
         f'<span><i class="sw cell-open"></i> open</span>'
         f'<span><i class="sw sw-up"></i> advanced in window</span>'
+        f'<span><i class="sw sw-pr"></i> in open PR</span>'
         f'</div>'
         f'<div class="pmap-inspect muted" id="pmap-inspect">Tap or hover any cell for details.</div>'
         f'<script id="pmap-windows-data" type="application/json">{windows_json}</script>'
+        f'<script id="pmap-prs-data" type="application/json">{prs_map_json}</script>'
         f'</section>'
     )
 
@@ -1575,12 +2060,12 @@ def render(
 <title>core-v2 migration tracker</title>
 <style>
 :root {{ color-scheme: light dark; --fg: #1a1d21; --muted: #5c636e; --bg: #ffffff; --surface: #f5f6f8;
-        --border: #d8dce2; --accent: #3b6fd4; --warn: #a35a00; --ok: #1f8b4c; --bad: #c9372c;
+        --border: #d8dce2; --accent: #3b6fd4; --pr-accent: #7c3aed; --warn: #a35a00; --ok: #1f8b4c; --bad: #c9372c;
         --cell-done-bg: #2f6ee5; --cell-done-fg: #ffffff;
         --cell-built-bg: #f6e3b8; --cell-built-border: #d49b2a; --cell-built-fg: #5c3d00;
         --cell-open-bg: #eceff3; --cell-open-fg: #5c636e; }}
 @media (prefers-color-scheme: dark) {{ :root {{ --fg: #e6e8ea; --muted: #9aa1ab; --bg: #14161a;
-        --surface: #1d2025; --border: #33383f; --accent: #6f9bee; --warn: #e0a458; --ok: #4cc37d; --bad: #f06c64;
+        --surface: #1d2025; --border: #33383f; --accent: #6f9bee; --pr-accent: #a78bfa; --warn: #e0a458; --ok: #4cc37d; --bad: #f06c64;
         --cell-done-bg: #5b9bff; --cell-done-fg: #0b1628;
         --cell-built-bg: #3d2e14; --cell-built-border: #a67624; --cell-built-fg: #f0c26b;
         --cell-open-bg: #1e2228; --cell-open-fg: #8b93a0; }} }}
@@ -1649,14 +2134,19 @@ section {{ margin: 14px 0; }}
                 color: var(--ok); background: color-mix(in srgb, var(--ok) 12%, transparent); }}
 .pmap-gdelta.neg {{ color: var(--bad); border-color: color-mix(in srgb, var(--bad) 45%, var(--border));
                     background: color-mix(in srgb, var(--bad) 12%, transparent); }}
+.pmap-gdelta.pr {{ color: var(--pr-accent); border-color: color-mix(in srgb, var(--pr-accent) 45%, var(--border));
+                   background: color-mix(in srgb, var(--pr-accent) 12%, transparent); }}
 .pmap-grid {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(76px, 1fr)); gap: 4px; }}
-.pmap-cell {{ padding: 4px 6px; font: 11px/1.25 ui-monospace, SFMono-Regular, Menlo, monospace; text-align: left;
+.pmap-cell {{ position: relative; padding: 4px 6px; font: 11px/1.25 ui-monospace, SFMono-Regular, Menlo, monospace; text-align: left;
               border-radius: 3px; border: 1px solid var(--border); overflow: hidden; text-overflow: ellipsis;
               white-space: nowrap; cursor: pointer; transition: opacity 0.15s, box-shadow 0.15s; }}
+.pmap-cell.has-pr::after {{ content: ""; position: absolute; top: 2px; right: 2px; width: 5px; height: 5px;
+                            border-radius: 50%; background: var(--pr-accent); box-shadow: 0 0 0 1px var(--bg); }}
 .pmap-cell.selected {{ outline: 2px solid var(--accent); outline-offset: 1px; }}
 .pmap-diff-mode .pmap-cell.cell-dim {{ opacity: 0.28; filter: saturate(0.35); }}
 .pmap-diff-mode .pmap-cell.cell-up {{ opacity: 1; box-shadow: 0 0 0 2px var(--ok); font-weight: 650; }}
 .pmap-diff-mode .pmap-cell.cell-down {{ opacity: 1; box-shadow: 0 0 0 2px var(--bad); font-weight: 650; }}
+.pmap-diff-mode .pmap-cell.cell-pr {{ opacity: 1; box-shadow: 0 0 0 2px var(--pr-accent); font-weight: 650; }}
 .cell-done {{ background: var(--cell-done-bg); color: var(--cell-done-fg); border-color: transparent; }}
 .cell-built {{ background: var(--cell-built-bg); color: var(--cell-built-fg); border-color: var(--cell-built-border); }}
 .cell-open {{ background: var(--cell-open-bg); color: var(--cell-open-fg); border-color: var(--border); }}
@@ -1666,6 +2156,35 @@ section {{ margin: 14px 0; }}
 .pmap-legend .sw.cell-built {{ border-color: var(--cell-built-border); }}
 .pmap-legend .sw.cell-done {{ border-color: transparent; }}
 .pmap-legend .sw.sw-up {{ background: transparent; border-color: var(--ok); box-shadow: 0 0 0 1px var(--ok); }}
+.pmap-legend .sw.sw-pr {{ background: transparent; border-color: var(--pr-accent); box-shadow: 0 0 0 1px var(--pr-accent); }}
+.pmap-win-pr.active {{ box-shadow: inset 0 0 0 1px var(--pr-accent); color: var(--pr-accent); }}
+.pr-chip-btn {{ font: inherit; font-size: 11px; color: var(--fg); background: var(--surface);
+                border: 1px solid var(--border); border-radius: 999px; padding: 1px 8px; cursor: pointer; }}
+.pr-chip-btn.active {{ border-color: var(--pr-accent); color: var(--pr-accent); font-weight: 600;
+                       background: color-mix(in srgb, var(--pr-accent) 12%, transparent); }}
+.pr-stat {{ font-variant-numeric: tabular-nums; }}
+.stat-add {{ color: var(--ok); }}
+.stat-del {{ color: var(--bad); }}
+.pr-map-row {{ display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 6px; font-size: 12px; }}
+.pr-focus-btn {{ border-color: color-mix(in srgb, var(--pr-accent) 55%, var(--border)); color: var(--pr-accent); }}
+.pr-target-chip {{ background: var(--surface); border: 1px solid var(--border); border-radius: 4px; padding: 0 5px; line-height: 1.5; }}
+.pr-target-chip code {{ font-size: 11px; }}
+.pr-more {{ font-size: 11px; }}
+.pr-files {{ margin-top: 6px; font-size: 12px; }}
+.pr-files > summary {{ color: var(--muted); }}
+.pr-fgroup {{ margin: 6px 0 4px; }}
+.pr-fghead {{ font-size: 11px; font-weight: 600; color: var(--fg); margin-bottom: 2px; }}
+.pr-file-list {{ list-style: none; padding: 0; margin: 0 0 4px 6px; }}
+.pr-file-list li {{ display: flex; align-items: baseline; gap: 6px; margin: 2px 0; overflow-wrap: anywhere; }}
+.pr-file-list code {{ font-size: 11px; }}
+.pr-fst {{ display: inline-block; width: 14px; text-align: center; font: 700 10px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+           border-radius: 3px; flex-shrink: 0; }}
+.pr-fst-A {{ color: var(--ok); background: color-mix(in srgb, var(--ok) 15%, transparent); }}
+.pr-fst-D {{ color: var(--bad); background: color-mix(in srgb, var(--bad) 15%, transparent); }}
+.pr-fst-M {{ color: var(--warn); background: color-mix(in srgb, var(--warn) 15%, transparent); }}
+.pr-fst-R {{ color: var(--accent); background: color-mix(in srgb, var(--accent) 15%, transparent); }}
+.pr-fstat {{ font-size: 11px; white-space: nowrap; font-variant-numeric: tabular-nums; margin-left: auto; }}
+.pr-trunc {{ font-size: 11px; margin: 4px 0 0; }}
 .pmap-inspect {{ margin-top: 8px; padding: 6px 8px; border-radius: 4px; background: var(--bg);
                  border: 1px solid var(--border); font-size: 12px; min-height: 28px; }}
 .fold-section {{ margin: 16px 0; border: 1px solid var(--border); border-radius: 6px;
@@ -1801,16 +2320,22 @@ Regenerate: <code>python3 generate_tracker.py --repo &lt;core-v2 checkout&gt; --
   fmtTimes();
   setInterval(fmtTimes, 60000);
 
-  // Progress map tab switching, time-window diffs & cell inspector
+  // Progress map tab switching, time-window diffs, PR overlays & cell inspector
   const inspect = document.getElementById("pmap-inspect");
   const wsummary = document.getElementById("pmap-wsummary");
   let winData = {{ cur_rev: "", windows: {{}} }};
+  let prData = {{ core_prs: [], prs: {{}}, feat: {{}}, files: {{}} }};
   try {{
     const el = document.getElementById("pmap-windows-data");
     if (el) winData = JSON.parse(el.textContent || "{{}}");
   }} catch (_) {{}}
+  try {{
+    const pel = document.getElementById("pmap-prs-data");
+    if (pel) prData = JSON.parse(pel.textContent || "{{}}");
+  }} catch (_) {{}}
   let activeTab = "feat";
   let activeWin = "total";
+  let activePrFilter = null;
 
   function addSumBadge(text, dir) {{
     if (!wsummary) return;
@@ -1818,6 +2343,20 @@ Regenerate: <code>python3 generate_tracker.py --repo &lt;core-v2 checkout&gt; --
     sp.className = "delta" + (dir === "good" ? " delta-good" : dir === "bad" ? " delta-bad" : "");
     sp.textContent = text;
     wsummary.appendChild(sp);
+  }}
+
+  function addPrChip(label, prNum, isActive) {{
+    if (!wsummary) return;
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "pr-chip-btn" + (isActive ? " active" : "");
+    b.textContent = label;
+    b.addEventListener("click", () => {{
+      activeWin = "prs";
+      activePrFilter = prNum;
+      applyWindow();
+    }});
+    wsummary.appendChild(b);
   }}
 
   function applyWindow() {{
@@ -1828,10 +2367,88 @@ Regenerate: <code>python3 generate_tracker.py --repo &lt;core-v2 checkout&gt; --
     }});
     const panel = document.querySelector(`.pmap-panel[data-panel="${{activeTab}}"]`);
     if (!panel) return;
+    panel.querySelectorAll(".pmap-cell").forEach((c) => c.classList.remove("cell-dim", "cell-up", "cell-down", "cell-pr"));
+    panel.querySelectorAll(".pmap-gdelta").forEach((g) => {{
+      g.hidden = true;
+      g.textContent = "";
+      g.classList.remove("neg", "pr");
+    }});
+
+    if (activeWin === "prs") {{
+      const tabMap = prData[activeTab] || {{}};
+      panel.classList.add("pmap-diff-mode");
+      let prCellCount = 0;
+      panel.querySelectorAll(".pmap-group").forEach((grp) => {{
+        let grpCount = 0;
+        grp.querySelectorAll(".pmap-cell").forEach((c) => {{
+          const hits = tabMap[c.dataset.cellKey || ""] || [];
+          const match = activePrFilter
+            ? hits.some((h) => String(h.pr) === String(activePrFilter))
+            : hits.length > 0;
+          if (match) {{
+            c.classList.add("cell-pr");
+            prCellCount += 1;
+            grpCount += 1;
+          }} else {{
+            c.classList.add("cell-dim");
+          }}
+        }});
+        const gd = grp.querySelector(".pmap-gdelta");
+        if (gd && grpCount > 0) {{
+          gd.textContent = grpCount + " in PR" + (activePrFilter ? "" : "s");
+          gd.classList.add("pr");
+          gd.hidden = false;
+        }}
+      }});
+      if (wsummary) {{
+        wsummary.textContent = "";
+        if (activePrFilter && prData.prs[String(activePrFilter)]) {{
+          const info = prData.prs[String(activePrFilter)];
+          const a = document.createElement("a");
+          a.href = info.url;
+          const code = document.createElement("code");
+          code.textContent = "#" + info.number;
+          a.appendChild(code);
+          wsummary.appendChild(a);
+          const ttl = document.createElement("span");
+          ttl.className = "muted";
+          ttl.textContent = info.title;
+          wsummary.appendChild(ttl);
+          addSumBadge(prCellCount + " cell" + (prCellCount === 1 ? "" : "s") + " in view", "");
+          if (info.file_count > 0) {{
+            addSumBadge("+" + info.additions + "/-" + info.deletions, "");
+          }}
+          addPrChip("All PRs", null, false);
+          const resetBtn = document.createElement("button");
+          resetBtn.type = "button";
+          resetBtn.className = "pr-chip-btn";
+          resetBtn.textContent = "Total";
+          resetBtn.addEventListener("click", () => {{
+            activeWin = "total";
+            activePrFilter = null;
+            applyWindow();
+          }});
+          wsummary.appendChild(resetBtn);
+        }} else {{
+          const head = document.createElement("strong");
+          head.textContent = "Open PRs (not merged yet):";
+          wsummary.appendChild(head);
+          addSumBadge(prCellCount + " cell" + (prCellCount === 1 ? "" : "s") + " touched", "");
+          addPrChip("All", null, !activePrFilter);
+          (prData.core_prs || []).forEach((num) => {{
+            const info = prData.prs[String(num)];
+            if (!info) return;
+            if ((info.feat_cells || []).length === 0 && (info.file_cells || []).length === 0) return;
+            addPrChip("#" + num, String(num), String(activePrFilter) === String(num));
+          }});
+        }}
+        wsummary.hidden = false;
+      }}
+      return;
+    }}
+
     if (activeWin === "total" || !winData.windows[activeWin] || !winData.windows[activeWin].available) {{
       panel.classList.remove("pmap-diff-mode");
-      panel.querySelectorAll(".pmap-cell").forEach((c) => c.classList.remove("cell-dim", "cell-up", "cell-down"));
-      panel.querySelectorAll(".pmap-gdelta").forEach((g) => {{ g.hidden = true; g.textContent = ""; g.classList.remove("neg"); }});
       if (wsummary) wsummary.hidden = true;
       return;
     }}
@@ -1842,7 +2459,6 @@ Regenerate: <code>python3 generate_tracker.py --repo &lt;core-v2 checkout&gt; --
     let upCount = 0;
     let downCount = 0;
     panel.querySelectorAll(".pmap-cell").forEach((c) => {{
-      c.classList.remove("cell-dim", "cell-up", "cell-down");
       const ch = changes[c.dataset.cellKey || ""];
       if (ch) {{
         if (ch.dir === "up") {{ c.classList.add("cell-up"); upCount += 1; }}
@@ -1859,10 +2475,6 @@ Regenerate: <code>python3 generate_tracker.py --repo &lt;core-v2 checkout&gt; --
         gd.textContent = (d > 0 ? "+" : "") + d.toFixed(1);
         gd.classList.toggle("neg", d < 0);
         gd.hidden = false;
-      }} else {{
-        gd.hidden = true;
-        gd.textContent = "";
-        gd.classList.remove("neg");
       }}
     }});
     if (wsummary) {{
@@ -1872,7 +2484,10 @@ Regenerate: <code>python3 generate_tracker.py --repo &lt;core-v2 checkout&gt; --
       wsummary.appendChild(head);
       const meta = document.createElement("span");
       meta.className = "muted";
-      meta.textContent = w.base_rev + " → " + (winData.cur_rev || "") + " (" + w.commits + " commit" + (w.commits === 1 ? "" : "s") + ")";
+      const commitTxt = typeof w.commits === "number"
+        ? " (" + w.commits + " commit" + (w.commits === 1 ? "" : "s") + ")"
+        : "";
+      meta.textContent = w.base_rev + " → " + (winData.cur_rev || "") + commitTxt;
       wsummary.appendChild(meta);
       if (!diff.available) {{
         addSumBadge("file map baseline unavailable", "");
@@ -1899,17 +2514,21 @@ Regenerate: <code>python3 generate_tracker.py --repo &lt;core-v2 checkout&gt; --
     }}
   }}
 
+  function switchTab(tabName) {{
+    activeTab = tabName;
+    document.querySelectorAll(".pmap-tab").forEach((t) => {{
+      const on = t.dataset.tab === activeTab;
+      t.classList.toggle("active", on);
+      t.setAttribute("aria-selected", String(on));
+    }});
+    document.querySelectorAll(".pmap-panel").forEach((p) => {{
+      p.hidden = p.dataset.panel !== activeTab;
+    }});
+  }}
+
   document.querySelectorAll(".pmap-tab").forEach((tab) => {{
     tab.addEventListener("click", () => {{
-      activeTab = tab.dataset.tab || "feat";
-      document.querySelectorAll(".pmap-tab").forEach((t) => {{
-        const on = t.dataset.tab === activeTab;
-        t.classList.toggle("active", on);
-        t.setAttribute("aria-selected", String(on));
-      }});
-      document.querySelectorAll(".pmap-panel").forEach((p) => {{
-        p.hidden = p.dataset.panel !== activeTab;
-      }});
+      switchTab(tab.dataset.tab || "feat");
       applyWindow();
       if (inspect) inspect.textContent = "Tap or hover any cell for details.";
     }});
@@ -1918,19 +2537,56 @@ Regenerate: <code>python3 generate_tracker.py --repo &lt;core-v2 checkout&gt; --
     btn.addEventListener("click", () => {{
       if (btn.disabled) return;
       activeWin = btn.dataset.win || "total";
+      if (activeWin !== "prs") activePrFilter = null;
       applyWindow();
+    }});
+  }});
+  document.querySelectorAll(".pr-focus-btn").forEach((btn) => {{
+    btn.addEventListener("click", () => {{
+      const prNum = btn.dataset.focusPr;
+      if (!prNum) return;
+      const info = prData.prs[String(prNum)];
+      if (info) {{
+        const curHas = activeTab === "feat" ? (info.feat_cells || []).length > 0 : (info.file_cells || []).length > 0;
+        if (!curHas) {{
+          if (activeTab === "feat" && (info.file_cells || []).length > 0) switchTab("files");
+          else if (activeTab === "files" && (info.feat_cells || []).length > 0) switchTab("feat");
+        }}
+      }}
+      activeWin = "prs";
+      activePrFilter = String(prNum);
+      applyWindow();
+      const sec = document.getElementById("sec-pmap");
+      if (sec) sec.scrollIntoView({{ behavior: "smooth", block: "start" }});
     }});
   }});
   function showCell(el) {{
     if (!inspect) return;
     let stText = el.dataset.state || "";
-    if (activeWin !== "total" && winData.windows[activeWin] && winData.windows[activeWin].available) {{
+    if (activeWin !== "total" && activeWin !== "prs" && winData.windows[activeWin] && winData.windows[activeWin].available) {{
       const w = winData.windows[activeWin];
       const ch = ((w[activeTab] || {{}}).changes || {{}})[el.dataset.cellKey || ""];
       if (ch) stText = ch.from + " → " + ch.to + " in " + w.label;
       else stText = stText + " · unchanged in " + w.label;
     }}
-    inspect.textContent = el.dataset.label + " [" + stText + "] — " + el.dataset.desc;
+    inspect.textContent = "";
+    inspect.appendChild(document.createTextNode(el.dataset.label + " [" + stText + "] — " + el.dataset.desc));
+    const hits = (prData[activeTab] || {{}})[el.dataset.cellKey || ""] || [];
+    if (hits.length > 0) {{
+      inspect.appendChild(document.createTextNode(activeTab === "feat" ? " · Open PRs (touches related files): " : " · Open PRs: "));
+      hits.forEach((h, idx) => {{
+        if (idx > 0) inspect.appendChild(document.createTextNode(", "));
+        const info = prData.prs[String(h.pr)];
+        const a = document.createElement("a");
+        a.href = (info && info.url) || ("https://github.com/{REPO_SLUG}/pull/" + h.pr);
+        a.textContent = "#" + h.pr;
+        inspect.appendChild(a);
+        const notes = ["+" + (h.additions || 0) + "/-" + (h.deletions || 0)];
+        if (h.retires) notes.push("retires file");
+        if (h.adds_crate) notes.push("adds crate");
+        inspect.appendChild(document.createTextNode(" (" + notes.join(", ") + ")"));
+      }});
+    }}
   }}
   document.querySelectorAll(".pmap-cell").forEach((el) => {{
     el.addEventListener("mouseenter", () => showCell(el));

@@ -18,7 +18,8 @@ Everything except one file is **computed from guard-enforced repo state** on eve
 | Guard debt & allowlists | `driver_branch_baseline.json`, `hotpath_env_allowlist.tsv`, `tests/known_failures.tsv`, `FMT_PENDING` | CI-enforced shrink-only allowlists and known failing tool tests |
 | Certified devices | `tests/testlab/certified.tsv` | physical & simulated testlab baseline devices |
 | Commit feed | `git log` of the checked-out rev | the branch is the changelog (PR state is not: davdxpx cherry-picks) |
-| Open PRs | GitHub `pulls?state=open` API (`--prs`) | live open PRs with author, draft/base badges, and `updated_at` timestamps |
+| Open PRs | GitHub `pulls?state=open` + `/files` API (`--prs`) | live open PRs with author, draft/base badges, `+add/-del`, grouped affected files, and Progress Map overlay (`In PRs (N)` / `Show on map`) |
+| Since latest release | Highest `core-*` tag on `davdxpx/peanuts-native` | diffs `core-v2` tip against the latest `core-*` release tag to highlight changes not yet in a released APK build |
 
 `tracks.toml` and `progress.toml` are the tracker's config files:
 
