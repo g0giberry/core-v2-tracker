@@ -31,6 +31,8 @@ import json
 import re
 import subprocess
 import sys
+import tarfile
+import tempfile
 import tomllib
 from datetime import datetime, timezone
 from pathlib import Path
@@ -44,6 +46,20 @@ STATUS_WIDTH = {"not started": 0, "in progress": 50, "mostly landed": 75, "lande
 
 RUNTIME_LAYERS = {"base", "runtime", "backend", "link"}
 BUILD_LAYERS = {"build"}
+TIME_WINDOWS: list[tuple[str, str, int | None]] = [
+    ("zero", "Zero point", None),
+    ("7d", "7d", 7 * 86400),
+    ("24h", "24h", 24 * 3600),
+    ("6h", "6h", 6 * 3600),
+]
+WINDOW_LABELS = {
+    "zero": "since zero point",
+    "7d": "last 7d",
+    "24h": "last 24h",
+    "6h": "last 6h",
+}
+ARCHIVE_PATHS = ("crates", "engine", "scripts", "peanuts-docs", "tests", "app", "packer", ".github")
+STATE_RANK = {"open": 0, "built": 1, "done": 2}
 
 
 def git(repo: Path, *args: str) -> str:
@@ -98,7 +114,10 @@ def c_budget(
     dict[str, int],
 ]:
     """Return (total_ceiling, file_count, platform_total, ceiling_exceptions, platform_only, breakdown, files_map)."""
-    data = json.loads((repo / "scripts" / "c_subsystem_baseline.json").read_text(encoding="utf-8"))
+    base_path = repo / "scripts" / "c_subsystem_baseline.json"
+    if not base_path.is_file():
+        return 0, 0, 0, [], [], {"gfx": 0, "host": 0, "other": 0, "tests": 0, "spv": 0}, {}
+    data = json.loads(base_path.read_text(encoding="utf-8"))
     total = count = platform_total = 0
     ceiling_exceptions: list[tuple[str, int, str, int, str]] = []
     platform_only: list[tuple[str, int, int, str]] = []
@@ -693,7 +712,10 @@ def evaluate_cell(cell: dict, ctx: ProbeContext | None) -> dict:
 
     elif kind == "c_retired":
         paths = [str(p) for p in check.get("paths", [])]
-        present = [f"{p} ({ctx.c_files_map[p]:,} lines)" for p in paths if p in ctx.c_files_map]
+        if ctx.c_files_map:
+            present = [f"{p} ({ctx.c_files_map[p]:,} lines)" for p in paths if p in ctx.c_files_map]
+        else:
+            present = [p for p in paths if ctx.path_exists(p)]
         if not present:
             state, ev = "done", f"retired: {', '.join(paths)}"
         else:
@@ -901,12 +923,260 @@ def build_file_map(
     return [g for g in groups if g["cells"]]
 
 
+def resolve_window_rev(repo: Path, key: str, seconds: int | None, now_ts: int) -> tuple[str | None, int]:
+    """Return (baseline_full_hash_or_None, first_parent_commit_count) for a time window."""
+    if key == "zero":
+        r = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "--verify", f"{ZERO_POINT}^{{commit}}"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        rev = r.stdout.strip() if r.returncode == 0 else ""
+    else:
+        cutoff = now_ts - (seconds or 0)
+        r = subprocess.run(
+            ["git", "-C", str(repo), "rev-list", "--first-parent", "-1", f"--before={cutoff}", "HEAD"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        rev = r.stdout.strip() if r.returncode == 0 else ""
+    if not rev:
+        return None, 0
+    cnt = subprocess.run(
+        ["git", "-C", str(repo), "rev-list", "--first-parent", "--count", f"{rev}..HEAD"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    commits_n = int(cnt.stdout.strip()) if cnt.returncode == 0 and cnt.stdout.strip().isdigit() else 0
+    return rev, commits_n
+
+
+def extract_snapshot(repo: Path, rev: str, dest: Path) -> bool:
+    """Extract tracked ARCHIVE_PATHS from `rev` into `dest` using streaming `git archive`."""
+    ls = subprocess.run(
+        ["git", "-C", str(repo), "ls-tree", "--name-only", rev],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if ls.returncode != 0:
+        return False
+    existing = [p for p in ARCHIVE_PATHS if p in set(ls.stdout.splitlines())]
+    if not existing:
+        return False
+    dest.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.Popen(
+        ["git", "-C", str(repo), "archive", "--format=tar", rev, "--", *existing],
+        stdout=subprocess.PIPE,
+    )
+    try:
+        assert proc.stdout is not None
+        with tarfile.open(fileobj=proc.stdout, mode="r|") as tf:
+            try:
+                tf.extractall(dest, filter="data")
+            except TypeError:
+                tf.extractall(dest)
+    finally:
+        if proc.stdout is not None:
+            proc.stdout.close()
+        proc.wait()
+    return proc.returncode == 0
+
+
+def _flatten_groups(groups: list[dict], skip_manual: bool = False) -> tuple[dict[str, str], dict[str, float], float, int]:
+    """Return (cell_states, group_scores, total_score, total_cells) for a list of groups."""
+    cell_states: dict[str, str] = {}
+    group_scores: dict[str, float] = {}
+    tot_score = 0.0
+    tot_cells = 0
+    for g in groups:
+        gname = str(g.get("name", ""))
+        cells = g.get("cells", [])
+        gs, gt, _ = score_cells(cells)
+        group_scores[gname] = gs
+        tot_score += gs
+        tot_cells += gt
+        for c in cells:
+            if skip_manual and c.get("source") == "manual":
+                continue
+            cid = str(c.get("id", "?"))
+            st = str(c.get("state", "open")).strip().lower()
+            cell_states[f"{gname}/{cid}"] = st if st in VALID_CELL_STATES else "open"
+    return cell_states, group_scores, tot_score, tot_cells
+
+
+def eval_snapshot_state(snap_dir: Path, progress_path: Path | None) -> dict:
+    """Evaluate Feature Map, File Map, and KPI counts on a snapshot directory."""
+    _, _, _, ceiling_exceptions, _, c_cats, c_files_map = c_budget(snap_dir)
+    moved, gone, _, _, fn_per_file = function_ledger(snap_dir)
+    kl_counts, _, kl_per_file = knowledge_ledger(snap_dir)
+    has_baseline = (snap_dir / "scripts" / "c_subsystem_baseline.json").is_file()
+    probe_ctx = ProbeContext(snap_dir, c_files_map, fn_per_file)
+    feat_groups, _, _, _, _ = load_progress(snap_dir, progress_path, ctx=probe_ctx)
+    feat_cells, feat_gscores, feat_score, feat_total = _flatten_groups(feat_groups, skip_manual=True)
+
+    has_layers = (snap_dir / "scripts" / "check_crate_layers.py").is_file()
+    if has_layers:
+        layers, present, _, _ = crate_coverage(snap_dir)
+        file_groups = build_file_map(layers, present, c_files_map, ceiling_exceptions, fn_per_file, kl_per_file)
+        file_cells, file_gscores, file_score, file_total = _flatten_groups(file_groups, skip_manual=False)
+    else:
+        file_cells, file_gscores, file_score, file_total = {}, {}, 0.0, 0
+
+    return {
+        "feat_cells": feat_cells,
+        "feat_gscores": feat_gscores,
+        "feat_score": feat_score,
+        "feat_total": feat_total,
+        "file_cells": file_cells,
+        "file_gscores": file_gscores,
+        "file_score": file_score,
+        "file_total": file_total,
+        "has_layers": has_layers,
+        "core_rt": (c_cats["gfx"] + c_cats["host"]) if has_baseline else None,
+        "kl_resolved": kl_counts["test"] + kl_counts["corpus"] + kl_counts["quirk"] + kl_counts["obsolete"],
+        "fn_accounted": moved + gone,
+    }
+
+
+def _build_map_diff(
+    cur_cells: dict[str, str],
+    cur_gscores: dict[str, float],
+    cur_score: float,
+    cur_total: int,
+    base_cells: dict[str, str],
+    base_gscores: dict[str, float],
+    base_score: float,
+    base_total: int,
+    available: bool = True,
+) -> dict:
+    """Compute a compact diff dict between baseline and current map states."""
+    if not available:
+        return {"available": False, "delta_score": 0.0, "delta_pct": 0, "changes": {}, "group_deltas": {}}
+    changes: dict[str, dict[str, str]] = {}
+    for key, cur_st in cur_cells.items():
+        if key not in base_cells:
+            continue
+        old_st = base_cells[key]
+        if old_st != cur_st:
+            direction = "up" if STATE_RANK.get(cur_st, 0) > STATE_RANK.get(old_st, 0) else "down"
+            changes[key] = {"from": old_st, "to": cur_st, "dir": direction}
+    group_deltas: dict[str, float] = {}
+    for gname, cur_gs in cur_gscores.items():
+        if gname in base_gscores:
+            d = round(cur_gs - base_gscores[gname], 1)
+            if d != 0:
+                group_deltas[gname] = d
+    cur_pct = round(100 * cur_score / cur_total) if cur_total else 0
+    base_pct = round(100 * base_score / base_total) if base_total else 0
+    return {
+        "available": True,
+        "delta_score": round(cur_score - base_score, 1),
+        "delta_pct": cur_pct - base_pct,
+        "changes": changes,
+        "group_deltas": group_deltas,
+    }
+
+
+def compute_time_windows(
+    repo: Path,
+    cur_rev: str,
+    cur_state: dict,
+    progress_path: Path | None,
+    now_ts: int | None = None,
+) -> dict[str, dict]:
+    """Resolve and diff TIME_WINDOWS against HEAD, deduplicating shared baseline commits."""
+    if now_ts is None:
+        now_ts = int(git(repo, "log", "-1", "--format=%ct").strip())
+    resolved: dict[str, tuple[str | None, int]] = {}
+    unique_revs: set[str] = set()
+    for key, _label, secs in TIME_WINDOWS:
+        rev, cnt = resolve_window_rev(repo, key, secs, now_ts)
+        resolved[key] = (rev, cnt)
+        if rev and rev != cur_rev:
+            unique_revs.add(rev)
+
+    snap_states: dict[str, dict] = {cur_rev: cur_state}
+    if unique_revs:
+        with tempfile.TemporaryDirectory() as td:
+            tmp_root = Path(td)
+            for rev in sorted(unique_revs):
+                dest = tmp_root / rev[:12]
+                if extract_snapshot(repo, rev, dest):
+                    snap_states[rev] = eval_snapshot_state(dest, progress_path)
+
+    windows: dict[str, dict] = {}
+    for key, _label, _secs in TIME_WINDOWS:
+        rev, cnt = resolved[key]
+        if not rev or rev not in snap_states:
+            windows[key] = {
+                "label": WINDOW_LABELS[key],
+                "available": False,
+                "base_rev": "",
+                "commits": 0,
+                "feat": {"available": False, "delta_score": 0.0, "delta_pct": 0, "changes": {}, "group_deltas": {}},
+                "files": {"available": False, "delta_score": 0.0, "delta_pct": 0, "changes": {}, "group_deltas": {}},
+                "kpis": {"core_rt": None, "kl_resolved": 0, "fn_accounted": 0},
+            }
+            continue
+        base = snap_states[rev]
+        feat_diff = _build_map_diff(
+            cur_state["feat_cells"],
+            cur_state["feat_gscores"],
+            cur_state["feat_score"],
+            cur_state["feat_total"],
+            base["feat_cells"],
+            base["feat_gscores"],
+            base["feat_score"],
+            base["feat_total"],
+            available=True,
+        )
+        file_diff = _build_map_diff(
+            cur_state["file_cells"],
+            cur_state["file_gscores"],
+            cur_state["file_score"],
+            cur_state["file_total"],
+            base["file_cells"],
+            base["file_gscores"],
+            base["file_score"],
+            base["file_total"],
+            available=bool(base["has_layers"]),
+        )
+        core_rt_delta = (
+            cur_state["core_rt"] - base["core_rt"]
+            if cur_state["core_rt"] is not None and base["core_rt"] is not None
+            else None
+        )
+        windows[key] = {
+            "label": WINDOW_LABELS[key],
+            "available": True,
+            "base_rev": rev[:10],
+            "commits": cnt,
+            "feat": feat_diff,
+            "files": file_diff,
+            "kpis": {
+                "core_rt": core_rt_delta,
+                "kl_resolved": cur_state["kl_resolved"] - base["kl_resolved"],
+                "fn_accounted": cur_state["fn_accounted"] - base["fn_accounted"],
+            },
+        }
+    return windows
+
+
 def render_pmap_groups(groups: list[dict], e) -> tuple[str, float, int, int]:
     """Render progress map group HTML and return (html, total_score, total_cells, total_pct)."""
     parts = []
     tot_score = 0.0
     tot_cells = 0
     for g in groups:
+        gname = str(g.get("name", ""))
         cells = g.get("cells", [])
         gs, gt, gp = score_cells(cells)
         tot_score += gs
@@ -918,6 +1188,7 @@ def render_pmap_groups(groups: list[dict], e) -> tuple[str, float, int, int]:
                 st = "open"
             st_lbl = "done" if st == "done" else ("built, not default" if st == "built" else "open")
             cid = str(c.get("id", "?"))
+            cell_key = f"{gname}/{cid}"
             desc = str(c.get("desc", cid))
             source = str(c.get("source", "")).strip()
             evidence = str(c.get("evidence", "")).strip()
@@ -928,13 +1199,15 @@ def render_pmap_groups(groups: list[dict], e) -> tuple[str, float, int, int]:
             tip = f"{cid} [{st_lbl}] — {desc}"
             cell_btns.append(
                 f'<button type="button" class="pmap-cell cell-{st}" '
+                f'data-cell-key="{e(cell_key)}" data-group="{e(gname)}" '
                 f'data-label="{e(cid)}" data-state="{e(st_lbl)}" data-desc="{e(desc)}" '
                 f'title="{e(tip)}">{e(cid)}</button>'
             )
         parts.append(
-            f'<div class="pmap-group">'
-            f'<div class="pmap-ghead"><strong>{e(str(g.get("name", "")))}</strong> '
-            f'<span class="muted">{gp}% ({gs:.1f}/{gt})</span></div>'
+            f'<div class="pmap-group" data-group-name="{e(gname)}">'
+            f'<div class="pmap-ghead"><strong>{e(gname)}</strong> '
+            f'<span class="muted">{gp}% ({gs:.1f}/{gt})</span> '
+            f'<span class="pmap-gdelta" hidden></span></div>'
             f'<div class="pmap-grid">{"".join(cell_btns)}</div></div>'
         )
     tot_pct = round(100 * tot_score / tot_cells) if tot_cells else 0
@@ -1042,6 +1315,25 @@ def render(
     kl_resolved = kl_counts["test"] + kl_counts["corpus"] + kl_counts["quirk"] + kl_counts["obsolete"]
     kl_total = kl_resolved + kl_counts["open"]
     kl_pct = round(100 * kl_resolved / kl_total) if kl_total else 0
+
+    feat_cells_cur, feat_gscores_cur, _, _ = _flatten_groups(feat_groups, skip_manual=True)
+    file_cells_cur, file_gscores_cur, _, _ = _flatten_groups(file_groups, skip_manual=False)
+    cur_state = {
+        "feat_cells": feat_cells_cur,
+        "feat_gscores": feat_gscores_cur,
+        "feat_score": feat_score,
+        "feat_total": feat_total,
+        "file_cells": file_cells_cur,
+        "file_gscores": file_gscores_cur,
+        "file_score": file_score,
+        "file_total": file_total,
+        "has_layers": True,
+        "core_rt": core_rt,
+        "kl_resolved": kl_resolved,
+        "fn_accounted": fn_accounted,
+    }
+    time_windows = compute_time_windows(repo, full_rev, cur_state, progress_path)
+    windows_json = json.dumps({"cur_rev": rev, "windows": time_windows}, separators=(",", ":")).replace("</", "<\\/")
 
     track_list = tracks.get("track", [])
     track_rows_html = []
@@ -1279,15 +1571,33 @@ def render(
     extra_txt = f" Unlisted in LAYERS: {', '.join(e(x) for x in extra)}." if extra else ""
     fn_chip = '<span class="chip warn-chip">action needed</span>' if open_ > 0 else '<span class="chip">0 open</span>'
 
+    win_btns = ['<button type="button" class="pmap-win active" data-win="total" aria-pressed="true">Total</button>']
+    for wkey, wlabel, _ in TIME_WINDOWS:
+        avail = bool(time_windows.get(wkey, {}).get("available"))
+        if avail:
+            win_btns.append(
+                f'<button type="button" class="pmap-win" data-win="{e(wkey)}" aria-pressed="false">{e(wlabel)}</button>'
+            )
+        else:
+            win_btns.append(
+                f'<button type="button" class="pmap-win" data-win="{e(wkey)}" aria-pressed="false" '
+                f'disabled title="Not enough git history">{e(wlabel)}</button>'
+            )
+
     pmap_section_html = (
         f'<section class="pmap" id="sec-pmap">'
         f'<div class="pmap-head"><h2>Progress</h2>'
+        f'<div class="pmap-controls">'
         f'<div class="pmap-tabs" role="tablist" aria-label="Progress map view">'
         f'<button type="button" class="pmap-tab active" role="tab" aria-selected="true" data-tab="feat">'
         f'Feature map {prog_chip}</button>'
         f'<button type="button" class="pmap-tab" role="tab" aria-selected="false" data-tab="files">'
         f'C → Rust files <span class="chip">machine</span></button>'
-        f'</div></div>'
+        f'</div>'
+        f'<div class="pmap-window-bar" role="group" aria-label="Progress time window">'
+        f'{"".join(win_btns)}'
+        f'</div></div></div>'
+        f'<div class="pmap-wsummary" id="pmap-wsummary" hidden></div>'
         f'<div class="pmap-panel" data-panel="feat">'
         f'<p class="muted pmap-sub">{e(prog_subtitle)}</p>'
         f'{feat_html or "<p class=muted>No progress groups configured.</p>"}'
@@ -1300,8 +1610,10 @@ def render(
         f'<span><i class="sw cell-done"></i> done</span>'
         f'<span><i class="sw cell-built"></i> built, not default</span>'
         f'<span><i class="sw cell-open"></i> open</span>'
+        f'<span><i class="sw sw-up"></i> advanced in window</span>'
         f'</div>'
         f'<div class="pmap-inspect muted" id="pmap-inspect">Tap or hover any cell for details.</div>'
+        f'<script id="pmap-windows-data" type="application/json">{windows_json}</script>'
         f'</section>'
     )
 
@@ -1365,19 +1677,38 @@ section {{ margin: 14px 0; }}
          border-radius: 8px; background: var(--surface); }}
 .pmap-head {{ display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }}
 .pmap-head h2 {{ margin: 0; font-size: 18px; }}
+.pmap-controls {{ display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; }}
 .pmap-tabs {{ display: flex; gap: 6px; flex-wrap: wrap; }}
 .pmap-tab {{ display: inline-flex; align-items: center; gap: 6px; font: inherit; font-size: 12px; color: var(--muted);
              background: transparent; border: 1px solid var(--border); border-radius: 999px;
              padding: 3px 10px; cursor: pointer; }}
 .pmap-tab.active {{ color: var(--fg); background: var(--bg); border-color: var(--accent); font-weight: 600; }}
+.pmap-window-bar {{ display: inline-flex; gap: 4px; flex-wrap: wrap; padding: 2px; border: 1px solid var(--border);
+                    border-radius: 999px; background: var(--bg); }}
+.pmap-win {{ font: inherit; font-size: 11px; color: var(--muted); background: transparent; border: none;
+             border-radius: 999px; padding: 2px 9px; cursor: pointer; }}
+.pmap-win.active {{ color: var(--fg); background: var(--surface); box-shadow: inset 0 0 0 1px var(--accent); font-weight: 600; }}
+.pmap-win:disabled {{ opacity: 0.4; cursor: not-allowed; }}
+.pmap-wsummary {{ display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 8px 0 4px;
+                  padding: 6px 10px; border-radius: 6px; background: var(--bg);
+                  border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border)); font-size: 12px; }}
+.pmap-wsummary[hidden] {{ display: none; }}
 .pmap-sub {{ margin: 8px 0 10px; font-size: 13px; }}
 .pmap-group {{ margin: 10px 0; }}
 .pmap-ghead {{ display: flex; gap: 8px; align-items: baseline; font-size: 13px; margin-bottom: 4px; }}
+.pmap-gdelta {{ font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; padding: 0 6px;
+                border-radius: 999px; border: 1px solid color-mix(in srgb, var(--ok) 45%, var(--border));
+                color: var(--ok); background: color-mix(in srgb, var(--ok) 12%, transparent); }}
+.pmap-gdelta.neg {{ color: var(--bad); border-color: color-mix(in srgb, var(--bad) 45%, var(--border));
+                    background: color-mix(in srgb, var(--bad) 12%, transparent); }}
 .pmap-grid {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(76px, 1fr)); gap: 4px; }}
 .pmap-cell {{ padding: 4px 6px; font: 11px/1.25 ui-monospace, SFMono-Regular, Menlo, monospace; text-align: left;
               border-radius: 3px; border: 1px solid var(--border); overflow: hidden; text-overflow: ellipsis;
-              white-space: nowrap; cursor: pointer; }}
+              white-space: nowrap; cursor: pointer; transition: opacity 0.15s, box-shadow 0.15s; }}
 .pmap-cell.selected {{ outline: 2px solid var(--accent); outline-offset: 1px; }}
+.pmap-diff-mode .pmap-cell.cell-dim {{ opacity: 0.28; filter: saturate(0.35); }}
+.pmap-diff-mode .pmap-cell.cell-up {{ opacity: 1; box-shadow: 0 0 0 2px var(--ok); font-weight: 650; }}
+.pmap-diff-mode .pmap-cell.cell-down {{ opacity: 1; box-shadow: 0 0 0 2px var(--bad); font-weight: 650; }}
 .cell-done {{ background: var(--cell-done-bg); color: var(--cell-done-fg); border-color: transparent; }}
 .cell-built {{ background: var(--cell-built-bg); color: var(--cell-built-fg); border-color: var(--cell-built-border); }}
 .cell-open {{ background: var(--cell-open-bg); color: var(--cell-open-fg); border-color: var(--border); }}
@@ -1386,6 +1717,7 @@ section {{ margin: 14px 0; }}
                     margin-right: 4px; border: 1px solid var(--border); }}
 .pmap-legend .sw.cell-built {{ border-color: var(--cell-built-border); }}
 .pmap-legend .sw.cell-done {{ border-color: transparent; }}
+.pmap-legend .sw.sw-up {{ background: transparent; border-color: var(--ok); box-shadow: 0 0 0 1px var(--ok); }}
 .pmap-inspect {{ margin-top: 8px; padding: 6px 8px; border-radius: 4px; background: var(--bg);
                  border: 1px solid var(--border); font-size: 12px; min-height: 28px; }}
 .fold-section {{ margin: 16px 0; border: 1px solid var(--border); border-radius: 6px;
@@ -1522,25 +1854,136 @@ Regenerate: <code>python3 generate_tracker.py --repo &lt;core-v2 checkout&gt; --
   fmtTimes();
   setInterval(fmtTimes, 60000);
 
-  // Progress map tab switching & cell inspector
+  // Progress map tab switching, time-window diffs & cell inspector
   const inspect = document.getElementById("pmap-inspect");
+  const wsummary = document.getElementById("pmap-wsummary");
+  let winData = {{ cur_rev: "", windows: {{}} }};
+  try {{
+    const el = document.getElementById("pmap-windows-data");
+    if (el) winData = JSON.parse(el.textContent || "{{}}");
+  }} catch (_) {{}}
+  let activeTab = "feat";
+  let activeWin = "total";
+
+  function addSumBadge(text, dir) {{
+    if (!wsummary) return;
+    const sp = document.createElement("span");
+    sp.className = "delta" + (dir === "good" ? " delta-good" : dir === "bad" ? " delta-bad" : "");
+    sp.textContent = text;
+    wsummary.appendChild(sp);
+  }}
+
+  function applyWindow() {{
+    document.querySelectorAll(".pmap-win").forEach((b) => {{
+      const on = b.dataset.win === activeWin;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-pressed", String(on));
+    }});
+    const panel = document.querySelector(`.pmap-panel[data-panel="${{activeTab}}"]`);
+    if (!panel) return;
+    if (activeWin === "total" || !winData.windows[activeWin] || !winData.windows[activeWin].available) {{
+      panel.classList.remove("pmap-diff-mode");
+      panel.querySelectorAll(".pmap-cell").forEach((c) => c.classList.remove("cell-dim", "cell-up", "cell-down"));
+      panel.querySelectorAll(".pmap-gdelta").forEach((g) => {{ g.hidden = true; g.textContent = ""; g.classList.remove("neg"); }});
+      if (wsummary) wsummary.hidden = true;
+      return;
+    }}
+    const w = winData.windows[activeWin];
+    const diff = w[activeTab] || {{ available: false, changes: {{}}, group_deltas: {{}}, delta_score: 0, delta_pct: 0 }};
+    panel.classList.add("pmap-diff-mode");
+    const changes = diff.changes || {{}};
+    let upCount = 0;
+    let downCount = 0;
+    panel.querySelectorAll(".pmap-cell").forEach((c) => {{
+      c.classList.remove("cell-dim", "cell-up", "cell-down");
+      const ch = changes[c.dataset.cellKey || ""];
+      if (ch) {{
+        if (ch.dir === "up") {{ c.classList.add("cell-up"); upCount += 1; }}
+        else {{ c.classList.add("cell-down"); downCount += 1; }}
+      }} else {{
+        c.classList.add("cell-dim");
+      }}
+    }});
+    panel.querySelectorAll(".pmap-group").forEach((grp) => {{
+      const gd = grp.querySelector(".pmap-gdelta");
+      if (!gd) return;
+      const d = (diff.group_deltas || {{}})[grp.dataset.groupName || ""];
+      if (typeof d === "number" && d !== 0) {{
+        gd.textContent = (d > 0 ? "+" : "") + d.toFixed(1);
+        gd.classList.toggle("neg", d < 0);
+        gd.hidden = false;
+      }} else {{
+        gd.hidden = true;
+        gd.textContent = "";
+        gd.classList.remove("neg");
+      }}
+    }});
+    if (wsummary) {{
+      wsummary.textContent = "";
+      const head = document.createElement("strong");
+      head.textContent = w.label.charAt(0).toUpperCase() + w.label.slice(1) + ":";
+      wsummary.appendChild(head);
+      const meta = document.createElement("span");
+      meta.className = "muted";
+      meta.textContent = w.base_rev + " → " + (winData.cur_rev || "") + " (" + w.commits + " commit" + (w.commits === 1 ? "" : "s") + ")";
+      wsummary.appendChild(meta);
+      if (!diff.available) {{
+        addSumBadge("file map baseline unavailable", "");
+      }} else if (upCount === 0 && downCount === 0) {{
+        addSumBadge("no cell changes", "");
+      }} else {{
+        const ds = diff.delta_score || 0;
+        const dp = diff.delta_pct || 0;
+        if (ds !== 0) addSumBadge((ds > 0 ? "+" : "") + ds.toFixed(1) + " (" + (dp > 0 ? "+" : "") + dp + "%)", ds > 0 ? "good" : "bad");
+        if (upCount > 0) addSumBadge(upCount + " advanced", "good");
+        if (downCount > 0) addSumBadge(downCount + " regressed", "bad");
+      }}
+      const k = w.kpis || {{}};
+      if (typeof k.core_rt === "number" && k.core_rt !== 0) {{
+        addSumBadge("Core C " + (k.core_rt > 0 ? "+" : "") + k.core_rt.toLocaleString() + " lines", k.core_rt < 0 ? "good" : "bad");
+      }}
+      if (typeof k.kl_resolved === "number" && k.kl_resolved !== 0) {{
+        addSumBadge("Ledger " + (k.kl_resolved > 0 ? "+" : "") + k.kl_resolved.toLocaleString(), k.kl_resolved > 0 ? "good" : "bad");
+      }}
+      if (typeof k.fn_accounted === "number" && k.fn_accounted !== 0) {{
+        addSumBadge("Removed C " + (k.fn_accounted > 0 ? "+" : "") + k.fn_accounted.toLocaleString(), k.fn_accounted > 0 ? "good" : "bad");
+      }}
+      wsummary.hidden = false;
+    }}
+  }}
+
   document.querySelectorAll(".pmap-tab").forEach((tab) => {{
     tab.addEventListener("click", () => {{
-      const name = tab.dataset.tab;
+      activeTab = tab.dataset.tab || "feat";
       document.querySelectorAll(".pmap-tab").forEach((t) => {{
-        const on = t.dataset.tab === name;
+        const on = t.dataset.tab === activeTab;
         t.classList.toggle("active", on);
         t.setAttribute("aria-selected", String(on));
       }});
       document.querySelectorAll(".pmap-panel").forEach((p) => {{
-        p.hidden = p.dataset.panel !== name;
+        p.hidden = p.dataset.panel !== activeTab;
       }});
+      applyWindow();
       if (inspect) inspect.textContent = "Tap or hover any cell for details.";
+    }});
+  }});
+  document.querySelectorAll(".pmap-win").forEach((btn) => {{
+    btn.addEventListener("click", () => {{
+      if (btn.disabled) return;
+      activeWin = btn.dataset.win || "total";
+      applyWindow();
     }});
   }});
   function showCell(el) {{
     if (!inspect) return;
-    inspect.textContent = el.dataset.label + " [" + el.dataset.state + "] — " + el.dataset.desc;
+    let stText = el.dataset.state || "";
+    if (activeWin !== "total" && winData.windows[activeWin] && winData.windows[activeWin].available) {{
+      const w = winData.windows[activeWin];
+      const ch = ((w[activeTab] || {{}}).changes || {{}})[el.dataset.cellKey || ""];
+      if (ch) stText = ch.from + " → " + ch.to + " in " + w.label;
+      else stText = stText + " · unchanged in " + w.label;
+    }}
+    inspect.textContent = el.dataset.label + " [" + stText + "] — " + el.dataset.desc;
   }}
   document.querySelectorAll(".pmap-cell").forEach((el) => {{
     el.addEventListener("mouseenter", () => showCell(el));

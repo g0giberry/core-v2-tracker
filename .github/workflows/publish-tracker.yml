@@ -79,7 +79,7 @@ jobs:
         run: |
           git init -q core
           git -C core remote add origin https://github.com/davdxpx/peanuts-native.git
-          git -C core fetch -q --depth=50 origin core-v2
+          git -C core fetch -q --shallow-since="14 days ago" origin core-v2 || git -C core fetch -q --depth=200 origin core-v2
           git -C core checkout -q FETCH_HEAD
           git -C core fetch -q --depth=1 origin refs/tags/pre-c-removal-2026-12-17:refs/tags/pre-c-removal-2026-12-17 || true
 

@@ -465,6 +465,118 @@ class TrackerTests(unittest.TestCase):
             m = gt.evaluate_cell({"id": "m1", "state": "built", "desc": "bug"}, ctx)
             self.assertEqual((m["state"], m["source"]), ("built", "manual"))
 
+    def test_time_windows_first_parent_and_diff(self) -> None:
+        import os
+        import time
+
+        now = int(time.time())
+
+        def commit_at(repo: Path, msg: str, ts: int) -> str:
+            env = os.environ.copy()
+            env["GIT_AUTHOR_DATE"] = f"{ts} +0000"
+            env["GIT_COMMITTER_DATE"] = f"{ts} +0000"
+            subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, env=env)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", msg], check=True, env=env)
+            return subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            out = Path(tmp) / "out" / "index.html"
+            prog = Path(tmp) / "progress.toml"
+            prog.write_text(
+                '[[group]]\nname = "Pass graph"\ncells = [\n'
+                '  { id = "L7", desc = "Rule L7", check = { kind = "rg_rule", rule = "PN_RG_RULE_L7_DS_NONE" } },\n'
+                '  { id = "bug", state = "open", desc = "Manual bug" },\n'
+                "]\n",
+                encoding="utf-8",
+            )
+            rg_abi = repo / "crates" / "rt-rendergraph" / "src" / "abi.rs"
+            rg_abi.parent.mkdir(parents=True)
+            (repo / "scripts").mkdir(parents=True)
+            (repo / "crates" / "rt-rendergraph" / "Cargo.toml").write_text("[package]\nname='rt-rendergraph'\n", encoding="utf-8")
+            (repo / "scripts" / "check_crate_layers.py").write_text('LAYERS = {"rt-rendergraph": "runtime"}\n', encoding="utf-8")
+            (repo / "scripts" / "c_subsystem_baseline.json").write_text(
+                json.dumps({"files": {"engine/gfx/a.c": 200}}), encoding="utf-8"
+            )
+            rg_abi.write_text(
+                "pub const PN_RG_RULE_L7_DS_NONE: u32 = 1 << 0;\n"
+                "pub const PN_RG_RULES_DEFAULT: u32 = 0;\n",
+                encoding="utf-8",
+            )
+
+            init_git_repo(repo)
+            rev_zero = commit_at(repo, "zero point", now - 48 * 3600)
+            subprocess.run(["git", "-C", str(repo), "tag", gt.ZERO_POINT], check=True)
+
+            # Side branch commit at now - 30h (must be ignored by --first-parent)
+            subprocess.run(["git", "-C", str(repo), "checkout", "-q", "-b", "side"], check=True)
+            (repo / "scripts" / "c_subsystem_baseline.json").write_text(
+                json.dumps({"files": {"engine/gfx/a.c": 999}}), encoding="utf-8"
+            )
+            rev_side = commit_at(repo, "side branch commit", now - 30 * 3600)
+            subprocess.run(["git", "-C", str(repo), "checkout", "-q", "-"], check=True)
+
+            # Mainline commit at now - 10h: L7 wired (built), C=180
+            rg_abi.write_text(
+                "pub const PN_RG_RULE_L7_DS_NONE: u32 = 1 << 0;\n"
+                "pub const PN_RG_RULES_DEFAULT: u32 = 0;\n"
+                "pub fn active(m: u32) -> bool { m & PN_RG_RULE_L7_DS_NONE != 0 }\n",
+                encoding="utf-8",
+            )
+            (repo / "scripts" / "c_subsystem_baseline.json").write_text(
+                json.dumps({"files": {"engine/gfx/a.c": 180}}), encoding="utf-8"
+            )
+            rev_10h = commit_at(repo, "l7 built", now - 10 * 3600)
+
+            # Merge side branch at now - 8h (keeping a.c=180), then advance L7 to done at now - 1h
+            env_m = os.environ.copy()
+            env_m["GIT_AUTHOR_DATE"] = f"{now - 8 * 3600} +0000"
+            env_m["GIT_COMMITTER_DATE"] = f"{now - 8 * 3600} +0000"
+            subprocess.run(
+                ["git", "-C", str(repo), "merge", "-q", "--no-ff", "--strategy=ours", "-m", "merge side", rev_side],
+                check=True,
+                env=env_m,
+            )
+            rg_abi.write_text(
+                "pub const PN_RG_RULE_L7_DS_NONE: u32 = 1 << 0;\n"
+                "pub const PN_RG_RULES_DEFAULT: u32 = 1;\n"
+                "pub fn active(m: u32) -> bool { m & PN_RG_RULE_L7_DS_NONE != 0 }\n",
+                encoding="utf-8",
+            )
+            (repo / "scripts" / "c_subsystem_baseline.json").write_text(
+                json.dumps({"files": {"engine/gfx/a.c": 150}}), encoding="utf-8"
+            )
+            commit_at(repo, "l7 default on", now - 3600)
+
+            # Verify --first-parent ignores rev_side for 24h window
+            r24, _ = gt.resolve_window_rev(repo, "24h", 24 * 3600, now)
+            self.assertEqual(r24, rev_zero)
+            self.assertNotEqual(r24, rev_side)
+
+            # Verify 6h picks rev_merge (after 10h, before 1h) with L7=built and a.c=180
+            tracks = {"done": {"text": "done"}, "track": [], "highlight": [], "open_work": []}
+            gt.render(repo, tracks, out, progress_path=prog)
+            html_out = out.read_text(encoding="utf-8")
+            self.assertIn('class="pmap-window-bar"', html_out)
+            self.assertIn('data-cell-key="Pass graph/L7"', html_out)
+            self.assertIn('id="pmap-windows-data"', html_out)
+
+            payload = json.loads(
+                html_out.split('<script id="pmap-windows-data" type="application/json">', 1)[1].split("</script>", 1)[0]
+            )
+            wins = payload["windows"]
+            self.assertFalse(wins["7d"]["available"])
+            self.assertTrue(wins["zero"]["available"])
+            self.assertEqual(wins["zero"]["base_rev"], rev_zero[:10])
+            self.assertEqual(wins["zero"]["feat"]["changes"]["Pass graph/L7"], {"from": "open", "to": "done", "dir": "up"})
+            self.assertEqual(wins["zero"]["kpis"]["core_rt"], -50)
+
+            self.assertTrue(wins["6h"]["available"])
+            self.assertEqual(wins["6h"]["feat"]["changes"]["Pass graph/L7"], {"from": "built", "to": "done", "dir": "up"})
+            self.assertAlmostEqual(wins["6h"]["feat"]["delta_score"], 0.5)
+            self.assertEqual(wins["6h"]["kpis"]["core_rt"], -30)
+            self.assertNotIn("Pass graph/bug", wins["6h"]["feat"]["changes"])
+
 
 if __name__ == "__main__":
     unittest.main()
