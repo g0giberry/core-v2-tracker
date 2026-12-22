@@ -1,12 +1,13 @@
-# Publishes the tracker page to GitHub Pages from this repo's default branch
-# (GitHub only runs schedule workflows there). Every 15 minutes: checks davdxpx/core-v2
-# tip and open PRs; regenerates only when something actually changed, or when tracker
-# files are pushed to main / manually dispatched. Nothing is pushed to davdxpx or
-# upstream - this repo is read-only against them.
+# Publishes the tracker page to GitHub Pages from this repo's default branch.
+# Primary trigger: the Cloudflare Worker in worker/ polls davdxpx/core-v2 every
+# minute, debounces changes for 5 minutes (15-minute max wait), and dispatches
+# this workflow via workflow_dispatch. A daily overnight schedule runs as a
+# fallback safety net (skipping when .last-rev already matches). Nothing is
+# pushed to davdxpx or upstream - this repo is read-only against them.
 name: publish-tracker
 on:
   schedule:
-    - cron: "3,18,33,48 * * * *" # every 15 minutes, offset from :00
+    - cron: "17 8 * * *" # daily overnight fallback (08:17 UTC / 3:17 AM EST / 4:17 AM EDT)
   push:
     branches:
       - main

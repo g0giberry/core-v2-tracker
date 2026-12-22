@@ -51,12 +51,16 @@ ledgers, the crate tree, and `git log`, and writes only the `--out` file.
 
 `.github/workflows/publish-tracker.yml` runs on the `main` branch:
 
-- **Every 15 minutes (`cron: "3,18,33,48 * * * *"`)**: checks `refs/heads/core-v2` and open PRs
-  against `.last-rev`; only when something changed does it shallow-fetch `core-v2`
-  (`--shallow-since="14 days ago"` so the **Total / 7d / 24h / 6h** Progress Map time-window
-  selector can diff historical snapshots), run unit tests, regenerate `site/index.html` + `site/meta.json`, deploy to GitHub
-  Pages, and commit `.last-rev`. Public repos have unlimited Actions minutes, and skipping
-  unchanged runs keeps Pages deploys at ≤4/hr (well under the 10/hr soft limit).
+- **Cloudflare Worker watcher (`worker/`)**: polls `refs/heads/core-v2`, open PRs, and the latest
+  `core-*` tag every minute (`* * * * *`), applies a **5-minute trailing debounce** with a
+  **15-minute max-wait cap**, and triggers `workflow_dispatch` only when something changed (0 KV
+  writes when idle). See [`worker/README.md`](worker/README.md) for architecture and secret setup.
+- **Daily overnight fallback (`cron: "17 8 * * *"`, 08:17 UTC / 3:17 AM EST / 4:17 AM EDT)**:
+  checks `refs/heads/core-v2` and open PRs against `.last-rev`; skips in ~15s when already up to
+  date. On a publish, it shallow-fetches `core-v2` (`--shallow-since="14 days ago"` so the
+  **Total / 7d / 24h / 6h** Progress Map time-window selector can diff historical snapshots), runs
+  unit tests, regenerates `site/index.html` + `site/meta.json`, deploys to GitHub Pages, and
+  commits `.last-rev`.
 - **Live browser refresh**: `site/index.html` polls `meta.json` every 60 seconds while the tab is
   visible (toggleable via `live: on/off` in the header) and reloads automatically when a new
   publish lands.
