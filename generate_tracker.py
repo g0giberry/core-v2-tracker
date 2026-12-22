@@ -2247,7 +2247,7 @@ footer {{ margin-top: 26px; padding-top: 10px; border-top: 1px solid var(--borde
 <p class="stamp"><a href="https://github.com/{REPO_SLUG}/tree/{BRANCH_NAME}">{e(BRANCH)}</a> @
 <a href="https://github.com/{REPO_SLUG}/commit/{e(full_rev)}"><code>{e(rev)}</code></a>
 (<time class="ts" datetime="{e(rev_iso)}" title="{e(rev_full)}">{e(rev_short)}</time>) ·
-generated {e(generated_short)} · checks every 15 min ·
+generated {e(generated_short)} · <span title="Polls every minute; publishes after 5 min quiet (15 min max wait)">checks every 1 min (5 min debounce)</span> ·
 <button type="button" class="live-btn" id="live-toggle" aria-pressed="true" title="Poll meta.json every 60s while tab is visible">live: on</button></p>
 </header>
 <div class="since-bar" id="since-bar" hidden><span id="since-text"></span><button type="button" class="live-btn mark-btn" id="mark-read">Mark read</button></div>
