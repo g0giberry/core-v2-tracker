@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -19,6 +20,27 @@ def init_git_repo(repo: Path) -> None:
 
 
 class TrackerTests(unittest.TestCase):
+    def test_shared_partition_table_requires_both_decoders(self) -> None:
+        progress = tomllib.loads(Path(__file__).with_name("progress.toml").read_text(encoding="utf-8"))
+        cell = next(c for g in progress["group"] for c in g["cells"] if c["id"] == "bc7-tab")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            source = repo / "crates/rt-texture/src/bcn.rs"
+            source.parent.mkdir(parents=True)
+            table = "const BC7_PART2: [u16; 64] = [0; 64];"
+            bc6 = "pub fn decode_bc6h_block() { BC7_PART2[0] }"
+            bc7 = "pub fn decode_bc7_block() { BC7_PART2[1] }"
+            for body, expected in [
+                (bc6 + bc7, "open"),
+                (table + bc7, "built"),
+                (bc6 + table, "built"),
+                (bc6 + table + bc7, "done"),
+            ]:
+                with self.subTest(body=body):
+                    source.write_text(body, encoding="utf-8")
+                    ctx = gt.ProbeContext(repo, {}, {})
+                    self.assertEqual(gt.evaluate_cell(cell, ctx)["state"], expected)
+
     def test_c_budget_separates_ceiling_exceptions_and_platform_only(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
