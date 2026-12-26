@@ -1302,6 +1302,10 @@ def extract_snapshot(repo: Path, rev: str, dest: Path) -> bool:
                 tf.extractall(dest, filter="data")
             except TypeError:
                 tf.extractall(dest)
+        # tarfile stops at the end marker. Let git finish writing the archive
+        # padding before closing the pipe, especially on Windows.
+        while proc.stdout.read(65536):
+            pass
     finally:
         if proc.stdout is not None:
             proc.stdout.close()
