@@ -329,6 +329,39 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(by_name["Vulkan replay (vk_android)"]["vka_tex.c"], "built")
         self.assertEqual(by_name["Host & HLE (host)"]["hle_new.c"], "open")
 
+    def test_texture_probes_require_runtime_callers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            texture = repo / "crates/rt-texture/src"
+            backend = repo / "crates/rt-vk-backend/src/texture"
+            vk = repo / "engine/gfx/vk_android"
+            for folder in (texture, backend, vk):
+                folder.mkdir(parents=True)
+            groups, *_ = gt.load_progress(repo, Path(__file__).with_name("progress.toml"), ctx=None)
+            cells = {c["id"]: c for g in groups for c in g["cells"]}
+
+            def states() -> list[str]:
+                ctx = gt.ProbeContext(repo, c_files_map={}, fn_per_file={})
+                return [gt.evaluate_cell(cells[key], ctx)["state"]
+                        for key in ("texlimit", "bcn-cpu", "bc7-tab", "bcn-pitch")]
+
+            self.assertEqual(states(), ["open"] * 4)
+            (texture / "texlimit.rs").write_text("pub fn prune_plan() {}", encoding="utf-8")
+            decoder = texture / "bcn.rs"
+            declarations = "pub fn decode_surface() {}\nconst BC7_PART2: [u16; 1] = [0];\n"
+            decoder.write_text(declarations, encoding="utf-8")
+            self.assertEqual(states(), ["built"] * 3 + ["open"])
+            (backend / "limit.rs").write_text("fn prune() { prune_plan(); }", encoding="utf-8")
+            decoder.write_text(declarations + "fn part() -> u16 { BC7_PART2[0] }", encoding="utf-8")
+            bridge = vk / "vka_bcn_fallback.c"
+            bridge.write_text("int decode() { return pn_bcn_decode_surface(); }", encoding="utf-8")
+            self.assertEqual(states(), ["done"] * 3 + ["open"])
+            with decoder.open("a", encoding="utf-8") as f:
+                f.write("\npub unsafe extern \"C\" fn pn_bcn_decode_pitched() {}")
+            self.assertEqual(states(), ["done"] * 3 + ["built"])
+            bridge.write_text("int decode() { return pn_bcn_decode_pitched(); }", encoding="utf-8")
+            self.assertEqual(states(), ["done"] * 4)
+
     def test_probe_engine_all_kinds(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
